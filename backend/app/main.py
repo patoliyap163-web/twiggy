@@ -3,9 +3,10 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app.config import get_settings
-from app.database import Base, engine
+from app.database import Base, engine, ensure_schema_compatibility
 import app.models  # noqa: F401 - registers SQLAlchemy models
 from app.api.auth import router as auth_router
+from app.api.commerce import router as commerce_router
 
 
 @asynccontextmanager
@@ -15,12 +16,14 @@ async def lifespan(_: FastAPI):
         raise RuntimeError(
             "JWT_SECRET_KEY must contain at least 32 bytes before starting the API"
         )
+    ensure_schema_compatibility()
     Base.metadata.create_all(bind=engine)
     yield
 
 
 app = FastAPI(title="Twiggy Genie API", version="0.2.0", lifespan=lifespan)
 app.include_router(auth_router)
+app.include_router(commerce_router)
 
 
 @app.get("/api/health")
