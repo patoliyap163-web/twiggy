@@ -19,7 +19,14 @@ from app.database import SessionLocal
 from app.models.dish import Dish
 from app.models.restaurant import Restaurant
 from app.models.user import User
-from app.services.commerce_service import add_cart_item, read_cart
+from app.services.commerce_service import (
+    add_cart_item,
+    cancel_order,
+    place_confirmed_order,
+    preview_confirmed_order,
+    read_cart,
+)
+from app.models.order import Order
 
 
 class TwiggyTokenVerifier(TokenVerifier):
@@ -281,6 +288,152 @@ def view_cart() -> dict:
                 }
                 for item in cart.items
             ],
+        }
+
+
+@mcp.tool(
+    name="preview_order",
+    description="Create a persisted, expiring checkout confirmation preview. This never creates or clears an order. It requires the authenticated user's cart.",
+)
+def preview_order() -> dict:
+    with SessionLocal() as db:
+        user = _authenticated_user(db)
+        try:
+            preview, confirmation_id = preview_confirmed_order(db, user)
+        except Exception as error:
+            raise _tool_error(error) from None
+        return {
+            "confirmation_id": confirmation_id,
+            "restaurant": {
+                "id": preview.restaurant_id,
+                "name": preview.restaurant_name,
+            },
+            "delivery_address": preview.delivery_address,
+            "items": [
+                {
+                    "dish_id": line.dish_id,
+                    "dish_name": line.dish_name,
+                    "quantity": line.quantity,
+                    "unit_price": line.unit_price,
+                    "subtotal": line.subtotal,
+                }
+                for line in preview.items
+            ],
+            "item_subtotal": preview.item_subtotal,
+            "delivery_fee": preview.delivery_fee,
+            "final_total": preview.final_total,
+        }
+
+
+@mcp.tool(
+    name="place_order",
+    description="Place an order only with a valid, unexpired confirmation ID and confirmed=true after the user clearly approves the displayed preview.",
+)
+def place_order(
+    confirmation_id: Annotated[str, Field(min_length=1, max_length=128)],
+    confirmed: bool = False,
+) -> dict:
+    with SessionLocal() as db:
+        user = _authenticated_user(db)
+        try:
+            order = place_confirmed_order(db, user, confirmation_id, confirmed)
+        except Exception as error:
+            raise _tool_error(error) from None
+        restaurant = db.get(Restaurant, order.restaurant_id)
+        return {
+            "id": order.id,
+            "status": order.status,
+            "restaurant": {
+                "id": restaurant.id if restaurant else order.restaurant_id,
+                "name": restaurant.name if restaurant else None,
+            },
+            "delivery_address": order.delivery_address,
+            "items": [
+                {
+                    "dish_id": item.dish_id,
+                    "dish_name": item.dish_name,
+                    "quantity": item.quantity,
+                    "unit_price": item.unit_price,
+                    "subtotal": item.subtotal,
+                }
+                for item in order.items
+            ],
+            "item_subtotal": order.item_subtotal,
+            "delivery_fee": order.delivery_fee,
+            "final_total": order.final_total,
+            "created_at": order.created_at.isoformat(),
+            "updated_at": order.updated_at.isoformat(),
+        }
+
+
+@mcp.tool(
+    name="track_order",
+    description="Retrieve an order only if it belongs to the authenticated user.",
+)
+def track_order(order_id: Annotated[str, Field(min_length=1, max_length=36)]) -> dict:
+    with SessionLocal() as db:
+        user = _authenticated_user(db)
+        order = db.scalar(
+            select(Order).where(Order.id == order_id, Order.user_id == user.id)
+        )
+        if order is None:
+            raise ToolError("Order not found")
+        restaurant = db.get(Restaurant, order.restaurant_id)
+        return {
+            "id": order.id,
+            "status": order.status,
+            "restaurant": {
+                "id": restaurant.id if restaurant else order.restaurant_id,
+                "name": restaurant.name if restaurant else None,
+                "is_open": restaurant.is_open if restaurant else None,
+            },
+            "delivery_address": order.delivery_address,
+            "items": [
+                {
+                    "dish_id": item.dish_id,
+                    "dish_name": item.dish_name,
+                    "quantity": item.quantity,
+                    "unit_price": item.unit_price,
+                    "subtotal": item.subtotal,
+                }
+                for item in order.items
+            ],
+            "item_subtotal": order.item_subtotal,
+            "delivery_fee": order.delivery_fee,
+            "final_total": order.final_total,
+            "created_at": order.created_at.isoformat(),
+            "updated_at": order.updated_at.isoformat(),
+        }
+
+
+@mcp.tool(
+    name="cancel_order",
+    description="Cancel an eligible order owned by the authenticated user.",
+)
+def cancel_order_tool(order_id: Annotated[str, Field(min_length=1, max_length=36)]) -> dict:
+    with SessionLocal() as db:
+        user = _authenticated_user(db)
+        order = db.scalar(
+            select(Order).where(Order.id == order_id, Order.user_id == user.id)
+        )
+        if order is None:
+            raise ToolError("Order not found")
+        try:
+            cancelled = cancel_order(db, order)
+        except Exception as error:
+            raise _tool_error(error) from None
+        restaurant = db.get(Restaurant, cancelled.restaurant_id)
+        return {
+            "id": cancelled.id,
+            "status": cancelled.status,
+            "restaurant": {
+                "id": restaurant.id if restaurant else cancelled.restaurant_id,
+                "name": restaurant.name if restaurant else None,
+            },
+            "item_subtotal": cancelled.item_subtotal,
+            "delivery_fee": cancelled.delivery_fee,
+            "final_total": cancelled.final_total,
+            "updated_at": cancelled.updated_at.isoformat(),
         }
 
 

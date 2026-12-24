@@ -66,9 +66,30 @@ The MCP session manager is started by the FastAPI application lifespan. MCP tool
 open independent SQLAlchemy sessions and reuse the commerce service for cart
 mutations and reads.
 
-Implemented MCP tools are `search_restaurants`, `get_menu`, `add_to_cart`, and
-`view_cart`. Order preview, placement, tracking, cancellation, and confirmation
-IDs remain outside this phase.
+Implemented MCP tools are:
+
+- `search_restaurants`
+- `get_menu`
+- `add_to_cart`
+- `view_cart`
+- `preview_order`
+- `place_order`
+- `track_order`
+- `cancel_order`
+
+`preview_order` creates a database-backed checkout confirmation containing a
+hashed confirmation ID, owner, cart version, restaurant, exact snapshot, totals,
+delivery address, creation time, and expiry. The cart and confirmation are
+versioned and snapshot-hashed. Cart mutations invalidate outstanding confirmations.
+Profile address changes invalidate outstanding confirmations. Placement rechecks
+the full current checkout and re-locks or writes-locks the cart, so stale previews
+cannot race past cart changes.
+
+Order placement and confirmation consumption occur in one SQLAlchemy transaction.
+An atomic conditional update consumes the confirmation only after the order and
+items are created; replay attempts fail because `consumed_at` is set. If any
+database operation fails, the transaction rolls back confirmation consumption,
+order items, and cart clearing.
 
 ## Authentication design
 
@@ -102,5 +123,6 @@ access independently of model instructions.
 ## Technical trade-offs
 
 - SQLite enables a zero-service local setup; PostgreSQL is used for production.
+- SQLite concurrent checkout and replay behavior has been tested locally. Live PostgreSQL integration testing remains outstanding; PostgreSQL placement uses row locking and the same conditional confirmation update.
 - SQLAlchemy JSON fields preserve portable allergen lists and JSONB on PostgreSQL.
 - Official dataset ids are retained as primary keys for competition compatibility.

@@ -1,9 +1,11 @@
+import hashlib
 import json
-from datetime import timedelta
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -14,6 +16,8 @@ from app.main import app
 from app.models.dish import Dish
 from app.models.restaurant import Restaurant
 from app.models.user import User
+from app.models.confirmation import CheckoutConfirmation
+from app.models.order import Order
 import app.mcp_server.server as mcp_server
 
 
@@ -182,7 +186,16 @@ def test_mcp_initialization_and_tool_discovery(mcp_client: TestClient):
     assert discovered.status_code == 200
     payload = discovered.json()
     names = {tool["name"] for tool in payload["result"]["tools"]}
-    assert {"search_restaurants", "get_menu", "add_to_cart", "view_cart"} <= names
+    assert {
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "view_cart",
+        "preview_order",
+        "place_order",
+        "track_order",
+        "cancel_order",
+    } <= names
 
 
 def test_missing_and_invalid_bearer_tokens_are_rejected(mcp_client: TestClient):
@@ -291,3 +304,458 @@ def test_invalid_dish_quantity_and_mixed_restaurant_rejection(mcp_client: TestCl
     )
     assert mixed.status_code == 200
     assert "another restaurant" in mixed.json()["result"]["content"][0]["text"]
+
+
+def test_preview_place_replay_cart_clear_and_tracking(mcp_client: TestClient):
+    auth = signup(mcp_client, "mcp-preview-place@example.com")
+    token = auth["access_token"]
+
+    add = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "add_to_cart", "arguments": {"dish_id": "D001", "quantity": 2}},
+    )
+    assert add.status_code == 200
+
+    preview = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "preview_order", "arguments": {}},
+    )
+    assert preview.status_code == 200
+    preview_payload = json.loads(preview.json()["result"]["content"][0]["text"])
+    confirmation_id = preview_payload["confirmation_id"]
+    assert confirmation_id
+    assert preview_payload["final_total"] == 500
+
+    missing_confirm = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "place_order", "arguments": {"confirmation_id": confirmation_id, "confirmed": False}},
+    )
+    assert missing_confirm.status_code == 200
+    assert missing_confirm.json()["result"]["isError"] is True
+
+    placed = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "place_order", "arguments": {"confirmation_id": confirmation_id, "confirmed": True}},
+    )
+    assert placed.status_code == 200
+    placed_payload = json.loads(placed.json()["result"]["content"][0]["text"])
+    order_id = placed_payload["id"]
+    assert placed_payload["status"] == "PLACED"
+    assert placed_payload["final_total"] == 500
+
+    replay = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "place_order", "arguments": {"confirmation_id": confirmation_id, "confirmed": True}},
+    )
+    assert replay.status_code == 200
+    assert replay.json()["result"]["isError"] is True
+
+    viewed = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "view_cart", "arguments": {}},
+    )
+    cart_payload = json.loads(viewed.json()["result"]["content"][0]["text"])
+    assert cart_payload["items"] == []
+
+    tracked = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "track_order", "arguments": {"order_id": order_id}},
+    )
+    tracked_payload = json.loads(tracked.json()["result"]["content"][0]["text"])
+    assert tracked_payload["id"] == order_id
+    assert tracked_payload["status"] == "PLACED"
+
+    cancelled = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "cancel_order", "arguments": {"order_id": order_id}},
+    )
+    cancelled_payload = json.loads(cancelled.json()["result"]["content"][0]["text"])
+    assert cancelled_payload["status"] == "CANCELLED"
+
+
+def test_stale_confirmation_cart_quantity_and_price_changes(mcp_client: TestClient):
+    auth = signup(mcp_client, "mcp-stale@example.com")
+    token = auth["access_token"]
+
+    rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "add_to_cart", "arguments": {"dish_id": "D001", "quantity": 1}},
+    )
+    preview = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "preview_order", "arguments": {}},
+    )
+    confirmation_id = json.loads(preview.json()["result"]["content"][0]["text"])["confirmation_id"]
+
+    rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "add_to_cart", "arguments": {"dish_id": "D001", "quantity": 1}},
+    )
+    stale = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "place_order", "arguments": {"confirmation_id": confirmation_id, "confirmed": True}},
+    )
+    assert stale.status_code == 200
+    assert stale.json()["result"]["isError"] is True
+
+    rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "preview_order", "arguments": {}},
+    )
+    new_preview = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "preview_order", "arguments": {}},
+    )
+    new_confirmation = json.loads(new_preview.json()["result"]["content"][0]["text"])["confirmation_id"]
+    with mcp_client.app.state.test_session() as db:
+        dish = db.get(Dish, "D001")
+        dish.price = 999
+        db.commit()
+
+    stale_price = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "place_order", "arguments": {"confirmation_id": new_confirmation, "confirmed": True}},
+    )
+    assert stale_price.status_code == 200
+    assert stale_price.json()["result"]["isError"] is True
+
+
+def test_checkout_ownership_expiry_and_track_cross_user(mcp_client: TestClient):
+    first = signup(mcp_client, "mcp-owner-first@example.com")
+    second = signup(mcp_client, "mcp-owner-second@example.com")
+    first_token = first["access_token"]
+    second_token = second["access_token"]
+
+    rpc(
+        mcp_client,
+        first_token,
+        "tools/call",
+        {"name": "add_to_cart", "arguments": {"dish_id": "D001", "quantity": 1}},
+    )
+    preview = rpc(
+        mcp_client,
+        first_token,
+        "tools/call",
+        {"name": "preview_order", "arguments": {}},
+    )
+    confirmation_id = json.loads(preview.json()["result"]["content"][0]["text"])["confirmation_id"]
+
+    mismatch = rpc(
+        mcp_client,
+        second_token,
+        "tools/call",
+        {"name": "place_order", "arguments": {"confirmation_id": confirmation_id, "confirmed": True}},
+    )
+    assert mismatch.status_code == 200
+    assert mismatch.json()["result"]["isError"] is True
+
+    placed = rpc(
+        mcp_client,
+        first_token,
+        "tools/call",
+        {"name": "place_order", "arguments": {"confirmation_id": confirmation_id, "confirmed": True}},
+    )
+    placed_payload = json.loads(placed.json()["result"]["content"][0]["text"])
+    order_id = placed_payload["id"]
+
+    cross_track = rpc(
+        mcp_client,
+        second_token,
+        "tools/call",
+        {"name": "track_order", "arguments": {"order_id": order_id}},
+    )
+    assert cross_track.status_code == 200
+    assert cross_track.json()["result"]["isError"] is True
+
+    cross_cancel = rpc(
+        mcp_client,
+        second_token,
+        "tools/call",
+        {"name": "cancel_order", "arguments": {"order_id": order_id}},
+    )
+    assert cross_cancel.status_code == 200
+    assert cross_cancel.json()["result"]["isError"] is True
+
+
+def test_expired_confirmation_and_concurrent_replay(mcp_client: TestClient):
+    auth = signup(mcp_client, "mcp-expiry-concurrent@example.com")
+    token = auth["access_token"]
+    rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "add_to_cart", "arguments": {"dish_id": "D001", "quantity": 1}},
+    )
+    preview = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "preview_order", "arguments": {}},
+    )
+    preview_payload = json.loads(preview.json()["result"]["content"][0]["text"])
+    confirmation_id = preview_payload["confirmation_id"]
+
+    with mcp_client.app.state.test_session() as db:
+        confirmation = db.scalar(
+            select(CheckoutConfirmation).where(
+                CheckoutConfirmation.confirmation_hash
+                == hashlib.sha256(confirmation_id.encode("utf-8")).hexdigest()
+            )
+        )
+        confirmation.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        db.commit()
+
+    expired = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "place_order", "arguments": {"confirmation_id": confirmation_id, "confirmed": True}},
+    )
+    assert expired.status_code == 200
+    assert expired.json()["result"]["isError"] is True
+
+    rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "add_to_cart", "arguments": {"dish_id": "D001", "quantity": 1}},
+    )
+    preview = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "preview_order", "arguments": {}},
+    )
+    confirmation_id = json.loads(preview.json()["result"]["content"][0]["text"])["confirmation_id"]
+
+    def place(_):
+        return rpc(
+            mcp_client,
+            token,
+            "tools/call",
+            {"name": "place_order", "arguments": {"confirmation_id": confirmation_id, "confirmed": True}},
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        responses = list(executor.map(place, range(2)))
+    successes = [
+        response
+        for response in responses
+        if response.status_code == 200 and not response.json()["result"].get("isError", False)
+    ]
+    assert len(successes) == 1
+
+
+def test_preview_empty_invalid_missing_and_reuse(mcp_client: TestClient):
+    auth = signup(mcp_client, "mcp-confirmation-inputs@example.com")
+    token = auth["access_token"]
+
+    empty = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "preview_order", "arguments": {}},
+    )
+    assert empty.status_code == 200
+    assert empty.json()["result"]["isError"] is True
+
+    missing = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "place_order", "arguments": {"confirmed": True}},
+    )
+    assert missing.status_code == 200
+    assert missing.json()["result"]["isError"] is True
+
+    invalid = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "place_order", "arguments": {"confirmation_id": "invalid-confirmation", "confirmed": True}},
+    )
+    assert invalid.status_code == 200
+    assert invalid.json()["result"]["isError"] is True
+
+    rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "add_to_cart", "arguments": {"dish_id": "D001", "quantity": 1}},
+    )
+    with mcp_client.app.state.test_session() as db:
+        order_count_before_preview = db.scalar(select(func.count()).select_from(Order))
+    preview = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "preview_order", "arguments": {}},
+    )
+    confirmation_id = json.loads(preview.json()["result"]["content"][0]["text"])["confirmation_id"]
+
+    with mcp_client.app.state.test_session() as db:
+        assert db.scalar(select(func.count()).select_from(Order)) == order_count_before_preview
+
+    missing_confirmed = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "place_order", "arguments": {"confirmation_id": confirmation_id}},
+    )
+    assert missing_confirmed.status_code == 200
+    assert missing_confirmed.json()["result"]["isError"] is True
+
+    placed = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "place_order", "arguments": {"confirmation_id": confirmation_id, "confirmed": True}},
+    )
+    assert placed.status_code == 200
+    assert not placed.json()["result"].get("isError", False)
+
+    reused = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "place_order", "arguments": {"confirmation_id": confirmation_id, "confirmed": True}},
+    )
+    assert reused.status_code == 200
+    assert reused.json()["result"]["isError"] is True
+
+
+def test_clear_delivery_address_and_availability_invalidate_preview(mcp_client: TestClient):
+    auth = signup(mcp_client, "mcp-checkout-invalidation@example.com")
+    token = auth["access_token"]
+    rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "add_to_cart", "arguments": {"dish_id": "D001", "quantity": 1}},
+    )
+
+    preview = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "preview_order", "arguments": {}},
+    )
+    confirmation_id = json.loads(preview.json()["result"]["content"][0]["text"])["confirmation_id"]
+    cleared = mcp_client.delete(
+        "/api/cart",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert cleared.status_code == 200
+
+    address_response = mcp_client.put(
+        "/api/auth/me",
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        json={"address": "Changed Address"},
+    )
+    assert address_response.status_code == 200
+
+    stale_address = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "place_order", "arguments": {"confirmation_id": confirmation_id, "confirmed": True}},
+    )
+    assert stale_address.status_code == 200
+    assert stale_address.json()["result"]["isError"] is True
+
+    rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "add_to_cart", "arguments": {"dish_id": "D001", "quantity": 1}},
+    )
+    preview = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "preview_order", "arguments": {}},
+    )
+    confirmation_id = json.loads(preview.json()["result"]["content"][0]["text"])["confirmation_id"]
+    rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "view_cart", "arguments": {}},
+    )
+    with mcp_client.app.state.test_session() as db:
+        db.get(Dish, "D001").is_available = False
+        db.commit()
+    stale_availability = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "place_order", "arguments": {"confirmation_id": confirmation_id, "confirmed": True}},
+    )
+    assert stale_availability.status_code == 200
+    assert stale_availability.json()["result"]["isError"] is True
+
+
+def test_clear_cart_restaurant_close_and_closed_order_rules(mcp_client: TestClient):
+    auth = signup(mcp_client, "mcp-checkout-closed@example.com")
+    token = auth["access_token"]
+    with mcp_client.app.state.test_session() as db:
+        dish = db.get(Dish, "D001")
+        dish.is_available = True
+        restaurant = db.get(Restaurant, "R001")
+        restaurant.is_open = True
+        db.commit()
+    rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "add_to_cart", "arguments": {"dish_id": "D001", "quantity": 1}},
+    )
+    preview = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "preview_order", "arguments": {}},
+    )
+    confirmation_id = json.loads(preview.json()["result"]["content"][0]["text"])["confirmation_id"]
+
+    with mcp_client.app.state.test_session() as db:
+        db.get(Restaurant, "R001").is_open = False
+        db.commit()
+    stale_closed = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "place_order", "arguments": {"confirmation_id": confirmation_id, "confirmed": True}},
+    )
+    assert stale_closed.status_code == 200
+    assert stale_closed.json()["result"]["isError"] is True

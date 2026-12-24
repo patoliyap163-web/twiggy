@@ -1,5 +1,7 @@
+from datetime import UTC, datetime
+
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -16,6 +18,7 @@ from app.schemas.user import (
     UserUpdate,
 )
 from app.services.auth_service import create_evaluation_user, register_user
+from app.models.confirmation import CheckoutConfirmation
 
 
 router = APIRouter(prefix="/api", tags=["authentication"])
@@ -86,6 +89,15 @@ def update_profile(
 
     for field, value in fields.items():
         setattr(user, field, value)
+    if "address" in fields:
+        db.execute(
+            update(CheckoutConfirmation)
+            .where(
+                CheckoutConfirmation.user_id == user.id,
+                CheckoutConfirmation.consumed_at.is_(None),
+            )
+            .values(consumed_at=datetime.now(UTC))
+        )
     try:
         db.commit()
     except IntegrityError:

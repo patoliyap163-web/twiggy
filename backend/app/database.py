@@ -35,6 +35,15 @@ def ensure_schema_compatibility() -> None:
             connection.exec_driver_sql(
                 "ALTER TABLE dishes ADD COLUMN is_available BOOLEAN NOT NULL DEFAULT 1"
             )
+        cart_table = connection.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='carts'"
+        ).first()
+        if cart_table is not None:
+            cart_columns = connection.exec_driver_sql("PRAGMA table_info(carts)").all()
+            if not any(column[1] == "version" for column in cart_columns):
+                connection.exec_driver_sql(
+                    "ALTER TABLE carts ADD COLUMN version INTEGER NOT NULL DEFAULT 1"
+                )
 
 
 def get_db() -> Iterator[Session]:

@@ -153,9 +153,17 @@ Available MCP tools:
 - `get_menu`: retrieve a restaurant menu and dish dietary details.
 - `add_to_cart`: add a dish to the current user's cart.
 - `view_cart`: view the current user's cart.
+- `preview_order`: calculate and persist an expiring checkout preview.
+- `place_order`: place an order only with the returned confirmation ID and `confirmed=true`.
+- `track_order`: retrieve an owned order and its status.
+- `cancel_order`: cancel an eligible owned order.
 
-Order preview, placement, tracking, cancellation, and confirmation IDs are not
-implemented as MCP tools in this phase.
+Checkout previews are persistent database confirmations and expire after
+`CONFIRMATION_EXPIRY_SECONDS` (15 minutes by default). The raw confirmation ID
+is returned once to the MCP caller; only a SHA-256 hash is stored. `place_order`
+requires explicit `confirmed=true` and a valid, unconsumed, unexpired preview.
+Cart, price, restaurant, address, and total changes invalidate stale previews.
+Local concurrency and replay protection are verified against SQLite. Live PostgreSQL integration testing remains outstanding for production deployment verification.
 
 ## Deployment
 

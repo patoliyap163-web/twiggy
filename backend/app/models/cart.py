@@ -29,6 +29,7 @@ class Cart(Base):
         default=lambda: datetime.now(UTC),
         onupdate=lambda: datetime.now(UTC),
     )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
 
     items: Mapped[list["CartItem"]] = relationship(
         back_populates="cart", cascade="all, delete-orphan"
