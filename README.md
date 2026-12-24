@@ -15,14 +15,17 @@ MCP Python server using streamable HTTP.
 - User signup, login, and authenticated profile management
 - Argon2id password hashing and expiring JWT access tokens
 - Fresh evaluation users from `POST /api/eval/token`
+- Restaurant discovery and menu filtering
+- Authenticated carts, checkout previews, orders, and lifecycle tracking
+- Authenticated MCP server foundation with Streamable HTTP at `/mcp`
+- MCP tools: `search_restaurants`, `get_menu`, `add_to_cart`, and `view_cart`
 
 ## Planned features
 
 - User registration, login, and profiles
-- Restaurant/menu search and cart management
-- Preview, confirmation, placement, cancellation, and lifecycle tracking
+- Confirmation ID workflow
 - Gemini Genie agent with MCP tool calls
-- MCP bearer authentication and all required MCP tools
+- Remaining MCP order tools
 - Guardrails, evaluation report, and React frontend
 
 ## Technology stack
@@ -128,7 +131,31 @@ API/MCP operations. The generated user has no public signup credentials.
 
 ## MCP client configuration
 
-Pending implementation of the `/mcp` streamable HTTP endpoint and bearer authentication.
+The official MCP SDK server is mounted in FastAPI at `/mcp/`. The endpoint requires
+`Authorization: Bearer <JWT_ACCESS_TOKEN>` and resolves the active user from the
+existing JWT subject. Missing, malformed, expired, or inactive-user credentials
+are rejected.
+
+Start the server locally:
+
+```powershell
+cd backend
+$env:JWT_SECRET_KEY="replace-with-at-least-32-random-bytes"
+python -m uvicorn app.main:app --reload
+```
+
+Connect an MCP client to `http://127.0.0.1:8000/mcp/` with the access token from
+signup, login, or `/api/eval/token`.
+
+Available MCP tools:
+
+- `search_restaurants`: search and filter restaurants.
+- `get_menu`: retrieve a restaurant menu and dish dietary details.
+- `add_to_cart`: add a dish to the current user's cart.
+- `view_cart`: view the current user's cart.
+
+Order preview, placement, tracking, cancellation, and confirmation IDs are not
+implemented as MCP tools in this phase.
 
 ## Deployment
 

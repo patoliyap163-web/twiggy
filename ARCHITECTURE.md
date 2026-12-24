@@ -42,7 +42,12 @@ creation/update timestamps. Diet and positive-budget checks are enforced at the
 database layer. Email is unique/indexed, and city/diet are indexed for profile
 and future discovery queries.
 
-Cart, order, and confirmation entities will be implemented in later phases.
+Phase 3 adds:
+
+- `carts` and `cart_items`: one cart per user, positive quantities, and unique dish lines.
+- `orders` and `order_items`: owner and restaurant relationships, immutable item price snapshots,
+  delivery totals, timestamps, and lifecycle status constraints.
+- Confirmation entities remain pending for the later agent/MCP phase.
 
 ## API communication
 
@@ -51,8 +56,19 @@ the same commerce services through MCP tool handlers.
 
 ## MCP tool flow
 
-Each tool will resolve the authenticated user, validate inputs, run guardrails,
-perform database mutations only when allowed, and return a typed Pydantic result.
+The official MCP Python SDK exposes a Streamable HTTP ASGI application mounted by
+FastAPI at `/mcp/`. Its `TokenVerifier` decodes the existing JWT, verifies expiry
+and token type, and resolves an active user from the database. The SDK stores the
+authenticated access-token context per request; protected tool handlers resolve
+the user ID only from that context and never accept it as a tool argument.
+
+The MCP session manager is started by the FastAPI application lifespan. MCP tools
+open independent SQLAlchemy sessions and reuse the commerce service for cart
+mutations and reads.
+
+Implemented MCP tools are `search_restaurants`, `get_menu`, `add_to_cart`, and
+`view_cart`. Order preview, placement, tracking, cancellation, and confirmation
+IDs remain outside this phase.
 
 ## Authentication design
 

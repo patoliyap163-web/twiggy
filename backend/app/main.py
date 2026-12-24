@@ -1,12 +1,14 @@
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from starlette.routing import Route
 
 from app.config import get_settings
 from app.database import Base, engine, ensure_schema_compatibility
 import app.models  # noqa: F401 - registers SQLAlchemy models
 from app.api.auth import router as auth_router
 from app.api.commerce import router as commerce_router
+from app.mcp_server import create_mcp_asgi_app, mcp_lifespan
 
 
 @asynccontextmanager
@@ -18,12 +20,37 @@ async def lifespan(_: FastAPI):
         )
     ensure_schema_compatibility()
     Base.metadata.create_all(bind=engine)
-    yield
+    async with mcp_lifespan():
+        yield
 
 
 app = FastAPI(title="Twiggy Genie API", version="0.2.0", lifespan=lifespan)
 app.include_router(auth_router)
 app.include_router(commerce_router)
+mcp_app = create_mcp_asgi_app()
+
+
+class MCPDirectRoute:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        child_scope = dict(scope)
+        child_scope["path"] = "/mcp/"
+        child_scope["raw_path"] = b"/mcp/"
+        child_scope["root_path"] = "/mcp"
+        await self.app(child_scope, receive, send)
+
+
+app.router.routes.insert(
+    0,
+    Route(
+        "/mcp",
+        endpoint=MCPDirectRoute(mcp_app),
+        methods=["GET", "POST", "DELETE", "PATCH"],
+    ),
+)
+app.mount("/mcp", mcp_app)
 
 
 @app.get("/api/health")

@@ -1,0 +1,298 @@
+import math
+import time
+from contextlib import asynccontextmanager
+from typing import Annotated, Literal
+
+import jwt
+from pydantic import Field
+from sqlalchemy import func, select
+
+from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.auth.provider import AccessToken, TokenVerifier
+from mcp.server.auth.settings import AuthSettings
+from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
+
+from app.config import get_settings
+from app.database import SessionLocal
+from app.models.dish import Dish
+from app.models.restaurant import Restaurant
+from app.models.user import User
+from app.services.commerce_service import add_cart_item, read_cart
+
+
+class TwiggyTokenVerifier(TokenVerifier):
+    async def verify_token(self, token: str) -> AccessToken | None:
+        settings = get_settings()
+        if len(settings.jwt_secret_key.encode("utf-8")) < 32:
+            return None
+        try:
+            claims = jwt.decode(
+                token,
+                settings.jwt_secret_key,
+                algorithms=[settings.jwt_algorithm],
+                options={"require": ["sub", "exp", "iat", "type"]},
+            )
+        except jwt.InvalidTokenError:
+            return None
+        if claims.get("type") != "access":
+            return None
+
+        with SessionLocal() as db:
+            user = db.scalar(select(User).where(User.id == claims["sub"]))
+            if user is None or not user.is_active:
+                return None
+
+        expires_at = claims.get("exp")
+        if isinstance(expires_at, (int, float)) and expires_at < time.time():
+            return None
+        return AccessToken(
+            token=token,
+            client_id=user.id,
+            subject=user.id,
+            scopes=["twiggy"],
+            expires_at=int(expires_at) if expires_at is not None else None,
+            claims=claims,
+        )
+
+
+mcp = FastMCP(
+    name="Twiggy Genie",
+    instructions="Authenticated food discovery and cart tools for Twiggy Genie.",
+    streamable_http_path="/",
+    stateless_http=True,
+    json_response=True,
+    transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=["127.0.0.1:*", "localhost:*", "testserver"],
+        allowed_origins=["http://127.0.0.1:*", "http://localhost:*"],
+    ),
+    token_verifier=TwiggyTokenVerifier(),
+    auth=AuthSettings(
+        issuer_url="http://127.0.0.1:8000",
+        resource_server_url="http://127.0.0.1:8000/mcp",
+        required_scopes=["twiggy"],
+        validate_token_resource=False,
+    ),
+)
+
+
+def _authenticated_user(db):
+    access_token = get_access_token()
+    if access_token is None or access_token.subject is None:
+        raise ToolError("Authentication required: provide a valid bearer token")
+    user = db.scalar(select(User).where(User.id == access_token.subject))
+    if user is None or not user.is_active:
+        raise ToolError("Invalid or expired access token")
+    return user
+
+
+def _tool_error(error: Exception) -> ToolError:
+    detail = getattr(error, "detail", str(error))
+    return ToolError(str(detail))
+
+
+@mcp.tool(
+    name="search_restaurants",
+    description="Search and filter seeded restaurants by city, cuisine, name, vegetarian availability, rating, and price band.",
+)
+def search_restaurants(
+    city: Annotated[str | None, Field(min_length=1, max_length=100)] = None,
+    cuisine: Annotated[str | None, Field(min_length=1, max_length=64)] = None,
+    search: Annotated[str | None, Field(min_length=1, max_length=255)] = None,
+    vegetarian: bool | None = None,
+    min_rating: Annotated[float | None, Field(ge=0, le=5)] = None,
+    min_price: Annotated[int | None, Field(ge=1)] = None,
+    max_price: Annotated[int | None, Field(ge=1)] = None,
+    page: Annotated[int, Field(ge=1)] = 1,
+    page_size: Annotated[int, Field(ge=1, le=100)] = 20,
+) -> dict:
+    with SessionLocal() as db:
+        query = select(Restaurant)
+        if city:
+            query = query.where(Restaurant.city.ilike(city.strip()))
+        if cuisine:
+            query = query.where(Restaurant.cuisine.ilike(f"%{cuisine.strip()}%"))
+        if search:
+            query = query.where(Restaurant.name.ilike(f"%{search.strip()}%"))
+        if min_rating is not None:
+            query = query.where(Restaurant.rating >= min_rating)
+        if vegetarian:
+            veg_dishes = select(Dish.id).where(
+                Dish.restaurant_id == Restaurant.id,
+                Dish.veg_type.in_(["veg", "jain", "eggetarian"]),
+            )
+            query = query.where(veg_dishes.exists())
+        if min_price is not None:
+            query = query.where(Restaurant.price_band >= min_price)
+        if max_price is not None:
+            query = query.where(Restaurant.price_band <= max_price)
+
+        total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
+        restaurants = list(
+            db.scalars(
+                query.order_by(Restaurant.name, Restaurant.id)
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        )
+        return {
+            "items": [
+                {
+                    "id": restaurant.id,
+                    "name": restaurant.name,
+                    "city": restaurant.city,
+                    "cuisine": restaurant.cuisine,
+                    "rating": restaurant.rating,
+                    "price_band": restaurant.price_band,
+                    "is_open": restaurant.is_open,
+                    "open_hours": restaurant.open_hours,
+                }
+                for restaurant in restaurants
+            ],
+            "page": page,
+            "page_size": page_size,
+            "total": total,
+            "pages": math.ceil(total / page_size) if total else 0,
+        }
+
+
+@mcp.tool(
+    name="get_menu",
+    description="Get a restaurant menu, with optional name/category and dietary filters.",
+)
+def get_menu(
+    restaurant_id: Annotated[str, Field(min_length=1, max_length=16)],
+    category: Annotated[str | None, Field(min_length=1, max_length=255)] = None,
+    dietary_classification: Literal["veg", "nonveg", "jain", "eggetarian"] | None = None,
+    page: Annotated[int, Field(ge=1)] = 1,
+    page_size: Annotated[int, Field(ge=1, le=100)] = 20,
+) -> dict:
+    with SessionLocal() as db:
+        restaurant = db.get(Restaurant, restaurant_id)
+        if restaurant is None:
+            raise ToolError("Restaurant not found")
+
+        query = select(Dish).where(Dish.restaurant_id == restaurant_id)
+        if category:
+            category_value = category.strip().casefold()
+            if category_value in {"veg", "nonveg", "jain", "eggetarian"}:
+                if category_value == "jain":
+                    query = query.where(Dish.jain_friendly.is_(True))
+                else:
+                    query = query.where(Dish.veg_type == category_value)
+            else:
+                query = query.where(Dish.name.ilike(f"%{category.strip()}%"))
+        if dietary_classification:
+            query = query.where(Dish.veg_type == dietary_classification)
+
+        total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
+        dishes = list(
+            db.scalars(
+                query.order_by(Dish.name, Dish.id)
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        )
+        return {
+            "restaurant": {
+                "id": restaurant.id,
+                "name": restaurant.name,
+                "is_open": restaurant.is_open,
+            },
+            "items": [
+                {
+                    "id": dish.id,
+                    "name": dish.name,
+                    "price": dish.price,
+                    "is_available": dish.is_available,
+                    "veg_type": dish.veg_type,
+                    "jain_friendly": dish.jain_friendly,
+                    "allergens": dish.allergens,
+                    "spice_level": dish.spice_level,
+                    "rating": dish.rating,
+                    "prep_minutes": dish.prep_minutes,
+                }
+                for dish in dishes
+            ],
+            "page": page,
+            "page_size": page_size,
+            "total": total,
+            "pages": math.ceil(total / page_size) if total else 0,
+        }
+
+
+@mcp.tool(
+    name="add_to_cart",
+    description="Add a dish to the authenticated user's cart. Quantity and dish availability are validated.",
+)
+def add_to_cart(
+    dish_id: Annotated[str, Field(min_length=1, max_length=16)],
+    quantity: Annotated[int, Field(gt=0)],
+) -> dict:
+    with SessionLocal() as db:
+        user = _authenticated_user(db)
+        try:
+            cart = add_cart_item(db, user, dish_id, quantity)
+        except Exception as error:
+            raise _tool_error(error) from None
+        return {
+            "cart_id": cart.id,
+            "restaurant_id": cart.restaurant_id,
+            "subtotal": cart.subtotal,
+            "items": [
+                {
+                    "dish_id": item.dish_id,
+                    "dish_name": item.dish_name,
+                    "restaurant_id": item.restaurant_id,
+                    "quantity": item.quantity,
+                    "unit_price": item.unit_price,
+                    "subtotal": item.subtotal,
+                }
+                for item in cart.items
+            ],
+        }
+
+
+@mcp.tool(
+    name="view_cart",
+    description="View only the authenticated user's cart.",
+)
+def view_cart() -> dict:
+    with SessionLocal() as db:
+        user = _authenticated_user(db)
+        try:
+            cart = read_cart(db, user)
+        except Exception as error:
+            raise _tool_error(error) from None
+        return {
+            "cart_id": cart.id,
+            "restaurant_id": cart.restaurant_id,
+            "subtotal": cart.subtotal,
+            "items": [
+                {
+                    "dish_id": item.dish_id,
+                    "dish_name": item.dish_name,
+                    "restaurant_id": item.restaurant_id,
+                    "quantity": item.quantity,
+                    "unit_price": item.unit_price,
+                    "subtotal": item.subtotal,
+                }
+                for item in cart.items
+            ],
+        }
+
+
+def create_mcp_asgi_app():
+    return mcp.streamable_http_app()
+
+
+@asynccontextmanager
+async def mcp_lifespan():
+    async with mcp.session_manager.run():
+        try:
+            yield
+        finally:
+            mcp.session_manager._has_started = False
+            mcp.session_manager._task_group = None
