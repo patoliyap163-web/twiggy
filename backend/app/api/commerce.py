@@ -210,7 +210,19 @@ def create_order(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> Order:
-    return place_order(db, user, payload.delivery_address)
+    from app.services.commerce_service import place_confirmed_order
+
+    if not payload.confirmation_id:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="A valid confirmation ID is required",
+        )
+    return place_confirmed_order(
+        db,
+        user,
+        payload.confirmation_id,
+        payload.confirmed,
+    )
 
 
 @router.get("/orders", response_model=list[OrderRead])

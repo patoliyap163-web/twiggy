@@ -1,0 +1,83 @@
+import { Search, SlidersHorizontal } from 'lucide-react'
+import { useCallback, useState } from 'react'
+import ErrorState from '../components/common/ErrorState'
+import LoadingState from '../components/common/LoadingState'
+import RestaurantCard from '../components/restaurant/RestaurantCard'
+import { restaurantService } from '../services/restaurantService'
+import { useAsync } from '../hooks/useAsync'
+
+export default function Home() {
+  const [filters, setFilters] = useState({ search: '', city: '', cuisine: '', vegetarian: false })
+  const [query, setQuery] = useState({})
+  const loadRestaurants = useCallback(
+    () => restaurantService.list({ ...query, page: 1, page_size: 24 }),
+    [query],
+  )
+  const { data, loading, error, execute } = useAsync(
+    loadRestaurants,
+    query,
+  )
+
+  const submit = (event) => {
+    event.preventDefault()
+    setQuery({
+      ...(filters.search && { search: filters.search }),
+      ...(filters.city && { city: filters.city }),
+      ...(filters.cuisine && { cuisine: filters.cuisine }),
+      ...(filters.vegetarian && { vegetarian: true }),
+    })
+  }
+
+  return (
+    <div className="mx-auto max-w-7xl px-5 py-10 lg:px-8 lg:py-14">
+      <section className="overflow-hidden rounded-4xl bg-forest px-6 py-10 text-white sm:px-10 lg:px-14 lg:py-14">
+        <p className="mb-3 text-sm font-bold uppercase tracking-[0.18em] text-[#b9cfc4]">Tonight, delivered</p>
+        <h1 className="max-w-2xl text-4xl font-bold leading-tight tracking-tight sm:text-5xl">
+          Find a meal worth talking about.
+        </h1>
+        <p className="mt-5 max-w-xl text-base text-[#d7e3dc]">
+          Discover restaurants, explore real menus, and let Twiggy Genie help you decide.
+        </p>
+        <form onSubmit={submit} className="mt-8 grid gap-3 rounded-3xl bg-white p-3 md:grid-cols-[1fr_180px_180px_auto]">
+          <label className="flex items-center gap-3 px-3">
+            <Search className="h-5 w-5 text-[#829189]" />
+            <input value={filters.search} onChange={(event) => setFilters({ ...filters, search: event.target.value })} placeholder="Restaurant name" className="w-full border-0 bg-transparent py-2 text-sm text-ink outline-none" />
+          </label>
+          <input value={filters.city} onChange={(event) => setFilters({ ...filters, city: event.target.value })} placeholder="City" className="rounded-2xl border border-[#e1e7e3] px-4 py-3 text-sm text-ink outline-none" />
+          <input value={filters.cuisine} onChange={(event) => setFilters({ ...filters, cuisine: event.target.value })} placeholder="Cuisine" className="rounded-2xl border border-[#e1e7e3] px-4 py-3 text-sm text-ink outline-none" />
+          <button type="submit" className="flex items-center justify-center gap-2 rounded-2xl bg-orange px-5 py-3 text-sm font-bold text-white">
+            <SlidersHorizontal className="h-4 w-4" /> Search
+          </button>
+        </form>
+        <label className="mt-4 inline-flex items-center gap-2 text-sm text-[#d7e3dc]">
+          <input type="checkbox" checked={filters.vegetarian} onChange={(event) => setFilters({ ...filters, vegetarian: event.target.checked })} className="h-4 w-4 accent-orange" />
+          Vegetarian options only
+        </label>
+      </section>
+
+      <section className="mt-10">
+        <div className="mb-6 flex items-end justify-between">
+          <div>
+            <p className="text-sm font-bold text-orange">Explore nearby</p>
+            <h2 className="mt-1 text-2xl font-bold">Restaurants</h2>
+          </div>
+          {data && <span className="text-sm text-[#718078]">{data.total} results</span>}
+        </div>
+        {loading && <LoadingState label="Finding restaurants..." />}
+        {!loading && error && <ErrorState message={error} onRetry={execute} />}
+        {!loading && !error && data && (
+          data.items?.length ? (
+            <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
+              {data.items.map((restaurant) => <RestaurantCard key={restaurant.id} restaurant={restaurant} />)}
+            </div>
+          ) : (
+            <div className="rounded-4xl border border-dashed border-[#d9e1dc] bg-white px-6 py-16 text-center">
+              <h3 className="font-bold">No restaurants found</h3>
+              <p className="mt-2 text-sm text-[#718078]">Try changing the city, cuisine, or search filters.</p>
+            </div>
+          )
+        )}
+      </section>
+    </div>
+  )
+}

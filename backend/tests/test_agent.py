@@ -17,6 +17,7 @@ from app.agent.conversation_service import _approval
 from app.core.confirmation_crypto import encrypt_confirmation_id
 from app.core.confirmation_crypto import decrypt_confirmation_id
 from app.core.confirmation_crypto import ConfirmationEncryptionError
+import app.core.confirmation_crypto as crypto
 from app.config import get_settings
 
 
@@ -246,6 +247,47 @@ def test_sequential_search_tool_call(agent_db):
     assert mcp.tool_calls == [("search_restaurants", {"city": "Bengaluru"})]
 
 
+def test_function_response_uses_gemini_supported_user_role(agent_db):
+    db, user = agent_db
+
+    class RoleCheckingGemini:
+        def __init__(self):
+            self.calls = 0
+
+        async def generate(self, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                return function_response("search_restaurants", {"city": "Bengaluru"})
+            contents = kwargs["contents"]
+            assert any(
+                content.get("role") == "user"
+                and any(
+                    "function_response" in part
+                    or "functionResponse" in part
+                    for part in content.get("parts", [])
+                )
+                for content in contents
+                if isinstance(content, dict)
+            )
+            return text_response("Search complete.")
+
+    mcp = FakeMCP(
+        calls={"search_restaurants": {"items": [], "total": 0}}
+    )
+    service = AgentConversationService(
+        db,
+        user,
+        "agent-token",
+        RoleCheckingGemini(),
+        mcp,
+    )
+
+    result = asyncio.run(
+        service.process("Find restaurants in Bengaluru", None)
+    )
+    assert result.response == "Search complete."
+
+
 def test_preview_requires_approval_before_place(agent_db):
     db, user = agent_db
     preview = {
@@ -387,16 +429,13 @@ def test_confirmation_id_is_encrypted_and_missing_key_fails_closed(agent_db, mon
     assert "secure-preview-id" not in encrypted
     assert decrypt_confirmation_id(encrypted) == "secure-preview-id"
 
-    monkeypatch.delenv("CHECKOUT_CONFIRMATION_ENCRYPTION_KEY", raising=False)
-    get_settings.cache_clear()
+    monkeypatch.setattr(
+        crypto,
+        "get_settings",
+        lambda: SimpleNamespace(checkout_confirmation_encryption_key=""),
+    )
     with pytest.raises(ConfirmationEncryptionError):
         encrypt_confirmation_id("secure-preview-id")
-    get_settings.cache_clear()
-    monkeypatch.setenv(
-        "CHECKOUT_CONFIRMATION_ENCRYPTION_KEY",
-        "ycV-VIjhR0LYqWQ6XTk-X4yw3jr8ljMVB47bW4IZPEM=",
-    )
-    get_settings.cache_clear()
 
 
 def test_legacy_plaintext_pending_preview_is_not_interpreted(agent_db):

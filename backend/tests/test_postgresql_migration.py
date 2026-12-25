@@ -29,6 +29,9 @@ def test_postgresql_migration_is_idempotent_and_conditional():
     assert "DELETE FROM pending_checkouts" in (
         POSTGRES_PENDING_CHECKOUT_MIGRATION
     )
+    assert "DROP COLUMN confirmation_id" in (
+        POSTGRES_PENDING_CHECKOUT_MIGRATION
+    )
 
 
 def test_postgresql_migration_executes_once_per_startup_call():

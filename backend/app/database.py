@@ -44,6 +44,19 @@ BEGIN
         WHERE encrypted_confirmation_id IS NULL
           AND preview IS NOT NULL
           AND (preview::text)::jsonb ? 'confirmation_id';
+
+        IF EXISTS (
+            SELECT 1
+            FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = 'pending_checkouts'
+              AND column_name = 'confirmation_id'
+        ) THEN
+            DELETE FROM pending_checkouts
+            WHERE confirmation_id IS NOT NULL;
+            ALTER TABLE pending_checkouts
+                DROP COLUMN confirmation_id;
+        END IF;
     END IF;
 END
 $migration$;
@@ -96,6 +109,45 @@ def ensure_schema_compatibility() -> None:
                     "ALTER TABLE pending_checkouts "
                     "ADD COLUMN encrypted_confirmation_id TEXT"
                 )
+            pending_columns = connection.exec_driver_sql(
+                "PRAGMA table_info(pending_checkouts)"
+            ).all()
+            if any(column[1] == "confirmation_id" for column in pending_columns):
+                connection.exec_driver_sql(
+                    "DELETE FROM pending_checkouts "
+                    "WHERE confirmation_id IS NOT NULL "
+                    "OR CAST(preview AS TEXT) LIKE '%confirmation_id%'"
+                )
+                try:
+                    connection.exec_driver_sql(
+                        "ALTER TABLE pending_checkouts "
+                        "DROP COLUMN confirmation_id"
+                    )
+                except Exception:
+                    connection.exec_driver_sql(
+                        "CREATE TABLE pending_checkouts__migration "
+                        "(id TEXT PRIMARY KEY, "
+                        "user_id TEXT NOT NULL, "
+                        "conversation_id TEXT NOT NULL UNIQUE, "
+                        "confirmation_hash TEXT NOT NULL, "
+                        "encrypted_confirmation_id TEXT, "
+                        "preview JSON NOT NULL, "
+                        "expires_at DATETIME NOT NULL, "
+                        "created_at DATETIME NOT NULL)"
+                    )
+                    connection.exec_driver_sql(
+                        "INSERT INTO pending_checkouts__migration "
+                        "(id,user_id,conversation_id,confirmation_hash,"
+                        "encrypted_confirmation_id,preview,expires_at,created_at) "
+                        "SELECT id,user_id,conversation_id,confirmation_hash,"
+                        "encrypted_confirmation_id,preview,expires_at,created_at "
+                        "FROM pending_checkouts"
+                    )
+                    connection.exec_driver_sql("DROP TABLE pending_checkouts")
+                    connection.exec_driver_sql(
+                        "ALTER TABLE pending_checkouts__migration "
+                        "RENAME TO pending_checkouts"
+                    )
 
 
 def get_db() -> Iterator[Session]:

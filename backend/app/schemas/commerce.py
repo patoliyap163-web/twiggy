@@ -83,6 +83,8 @@ class CartRead(BaseModel):
 
 class CheckoutRequest(BaseModel):
     delivery_address: str | None = Field(default=None, min_length=1, max_length=500)
+    confirmation_id: str | None = Field(default=None, min_length=1, max_length=128)
+    confirmed: bool = False
 
 
 class CheckoutLine(BaseModel):

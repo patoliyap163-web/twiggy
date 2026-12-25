@@ -231,6 +231,11 @@ class AgentConversationService:
                         status_code=429,
                         detail="AI service rate limit reached",
                     )
+                if status_code == 404 or code == 404:
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail="Configured Gemini model is unavailable",
+                    )
                 raise HTTPException(
                     status_code=status.HTTP_502_BAD_GATEWAY,
                     detail="AI service is unavailable",
@@ -335,7 +340,7 @@ class AgentConversationService:
                 contents.append(candidate.model_dump(exclude_none=True))
                 contents.append(
                     types.Content(
-                        role="tool",
+                        role="user",
                         parts=[
                             types.Part.from_function_response(
                                 name=name or "malformed_call",

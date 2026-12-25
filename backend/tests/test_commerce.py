@@ -9,7 +9,9 @@ from app.main import app
 from app.models.dish import Dish
 from app.models.order import Order
 from app.models.restaurant import Restaurant
+from app.models.user import User
 from app.services.commerce_service import cancel_order, transition_order_status
+from app.services.commerce_service import preview_confirmed_order
 
 
 @pytest.fixture
@@ -194,10 +196,10 @@ def test_empty_closed_and_failed_checkout_keep_cart(commerce_client: TestClient)
     auth = signup(commerce_client, "order@example.com")
     h = headers(auth["access_token"])
     assert commerce_client.post("/api/orders/preview", headers=h).status_code == 400
-    assert commerce_client.post("/api/orders", headers=h).status_code == 400
+    assert commerce_client.post("/api/orders", headers=h).status_code == 422
     commerce_client.post("/api/cart/items", headers=h, json={"dish_id": "DCLOSED", "quantity": 1})
     assert commerce_client.post("/api/orders/preview", headers=h).status_code == 409
-    assert commerce_client.post("/api/orders", headers=h).status_code == 409
+    assert commerce_client.post("/api/orders", headers=h).status_code == 422
     assert commerce_client.get("/api/cart", headers=h).json()["items"]
 
 
@@ -211,7 +213,14 @@ def test_successful_order_snapshot_cart_clear_and_ownership(commerce_client: Tes
     assert preview.status_code == 200
     assert preview.json()["item_subtotal"] == 500
     assert preview.json()["final_total"] == 500
-    placed = commerce_client.post("/api/orders", headers=h1)
+    with commerce_client.app.state.test_session() as db:
+        user = db.get(User, first["user"]["id"])
+        _, confirmation_id = preview_confirmed_order(db, user)
+    placed = commerce_client.post(
+        "/api/orders",
+        headers=h1,
+        json={"confirmation_id": confirmation_id, "confirmed": True},
+    )
     assert placed.status_code == 201
     order_id = placed.json()["id"]
     assert placed.json()["items"][0]["dish_name"] == "Masala Dosa"
@@ -233,7 +242,15 @@ def test_status_transitions_and_cancel_rules(commerce_client: TestClient):
     auth = signup(commerce_client, "status@example.com")
     h = headers(auth["access_token"])
     commerce_client.post("/api/cart/items", headers=h, json={"dish_id": "DTEST", "quantity": 1})
-    placed = commerce_client.post("/api/orders", headers=h)
+    with commerce_client.app.state.test_session() as db:
+        user = db.get(User, auth["user"]["id"])
+        _, confirmation_id = preview_confirmed_order(db, user)
+        db.commit()
+    placed = commerce_client.post(
+        "/api/orders",
+        headers=h,
+        json={"confirmation_id": confirmation_id, "confirmed": True},
+    )
     order_id = placed.json()["id"]
     assert commerce_client.get(f"/api/orders/{order_id}/status", headers=h).json()["status"] == "PLACED"
 
