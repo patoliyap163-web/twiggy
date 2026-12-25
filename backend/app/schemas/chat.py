@@ -1,0 +1,17 @@
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class ChatRequest(BaseModel):
+    conversation_id: str | None = Field(default=None, min_length=1, max_length=36)
+    message: str = Field(min_length=1, max_length=4000)
+
+
+class ChatResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    conversation_id: str
+    response: str
+    confirmation_required: bool = False
+    preview: dict | None = None
+    cart: dict | None = None
+    order: dict | None = None

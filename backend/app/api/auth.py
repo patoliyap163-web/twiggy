@@ -19,6 +19,7 @@ from app.schemas.user import (
 )
 from app.services.auth_service import create_evaluation_user, register_user
 from app.models.confirmation import CheckoutConfirmation
+from app.models.conversation import PendingCheckout
 
 
 router = APIRouter(prefix="/api", tags=["authentication"])
@@ -98,6 +99,7 @@ def update_profile(
             )
             .values(consumed_at=datetime.now(UTC))
         )
+        db.query(PendingCheckout).filter(PendingCheckout.user_id == user.id).delete()
     try:
         db.commit()
     except IntegrityError:

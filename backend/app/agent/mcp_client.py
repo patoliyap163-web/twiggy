@@ -1,0 +1,74 @@
+from __future__ import annotations
+
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
+from mcp.types import Tool
+
+
+ALLOWED_MCP_TOOLS = {
+    "search_restaurants",
+    "get_menu",
+    "add_to_cart",
+    "view_cart",
+    "preview_order",
+    "place_order",
+    "track_order",
+    "cancel_order",
+}
+
+
+class MCPToolClient:
+    def __init__(self, mcp_url: str):
+        self.mcp_url = mcp_url
+
+    async def discover_tools(self, bearer_token: str) -> list[Tool]:
+        async with streamablehttp_client(
+            self.mcp_url,
+            headers={"Authorization": f"Bearer {bearer_token}"},
+        ) as (read_stream, write_stream, _):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
+                result = await session.list_tools()
+                return [
+                    tool
+                    for tool in result.tools
+                    if tool.name in ALLOWED_MCP_TOOLS
+                ]
+
+    async def call_tool(
+        self,
+        bearer_token: str,
+        name: str,
+        arguments: dict,
+    ) -> dict:
+        if name not in ALLOWED_MCP_TOOLS:
+            raise ValueError("Tool execution is not allowed")
+        async with streamablehttp_client(
+            self.mcp_url,
+            headers={"Authorization": f"Bearer {bearer_token}"},
+        ) as (read_stream, write_stream, _):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
+                result = await session.call_tool(name, arguments)
+                if result.isError:
+                    text = "\n".join(
+                        item.text
+                        for item in result.content
+                        if getattr(item, "text", None)
+                    )
+                    raise RuntimeError(text or "MCP tool call failed")
+                if result.structuredContent is not None:
+                    return result.structuredContent
+                text = "\n".join(
+                    item.text
+                    for item in result.content
+                    if getattr(item, "text", None)
+                )
+                if text:
+                    import json
+
+                    try:
+                        return json.loads(text)
+                    except json.JSONDecodeError:
+                        return {"text": text}
+                return {}

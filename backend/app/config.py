@@ -14,6 +14,9 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     app_env: str = "development"
     confirmation_expiry_seconds: int = 900
+    gemini_model: str = "gemini-2.5-flash"
+    mcp_url: str = "http://127.0.0.1:8000/mcp"
+    checkout_confirmation_encryption_key: str = ""
 
     model_config = SettingsConfigDict(
         env_file=(PROJECT_ROOT / ".env", PROJECT_ROOT / "backend" / ".env"),

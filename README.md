@@ -18,14 +18,13 @@ MCP Python server using streamable HTTP.
 - Restaurant discovery and menu filtering
 - Authenticated carts, checkout previews, orders, and lifecycle tracking
 - Authenticated MCP server foundation with Streamable HTTP at `/mcp`
-- MCP tools: `search_restaurants`, `get_menu`, `add_to_cart`, and `view_cart`
+- MCP tools for discovery, menus, carts, checkout, tracking, and cancellation
+- Gemini-powered authenticated chat with persisted, user-owned conversations
 
 ## Planned features
 
 - User registration, login, and profiles
-- Confirmation ID workflow
-- Gemini Genie agent with MCP tool calls
-- Remaining MCP order tools
+- Frontend integration
 - Guardrails, evaluation report, and React frontend
 
 ## Technology stack
@@ -164,6 +163,55 @@ is returned once to the MCP caller; only a SHA-256 hash is stored. `place_order`
 requires explicit `confirmed=true` and a valid, unconsumed, unexpired preview.
 Cart, price, restaurant, address, and total changes invalidate stale previews.
 Local concurrency and replay protection are verified against SQLite. Live PostgreSQL integration testing remains outstanding for production deployment verification.
+
+Set `CHECKOUT_CONFIRMATION_ENCRYPTION_KEY` to a Fernet key generated with:
+
+```powershell
+python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+```
+
+The key must remain server-side and stable across application restarts. Do not reuse
+the JWT or Gemini keys. Keep it in the deployment secret manager and back up the key
+with its database. Legacy `pending_checkouts` rows containing plaintext
+`confirmation_id` in preview JSON are not interpreted as encrypted and are invalidated
+rather than accepted. Pending previews created with this implementation store the
+encrypted ID separately and store a sanitized preview JSON for chat/Gemini.
+Key rotation requires re-encrypting existing pending rows before changing the key;
+otherwise pending placements fail safely because encrypted IDs cannot be decrypted.
+
+At startup, PostgreSQL also runs an idempotent compatibility migration that adds
+`pending_checkouts.encrypted_confirmation_id` if the table exists and the column is
+missing. It invalidates legacy rows whose JSON preview still contains
+`confirmation_id`. It does not delete users, restaurants, dishes, carts, orders,
+conversations, or unrelated pending-checkout records. No live PostgreSQL server
+was available in the test environment, so PostgreSQL migration coverage is
+simulated and structural rather than a live database integration test.
+
+## Gemini chat API
+
+Configure `GEMINI_API_KEY`, `GEMINI_MODEL`, and `MCP_URL` before using the agent.
+`GEMINI_MODEL` defaults to `gemini-2.5-flash` and `MCP_URL` defaults to
+`http://127.0.0.1:8000/mcp`.
+
+Send an authenticated request:
+
+```json
+POST /api/chat
+Authorization: Bearer <JWT_ACCESS_TOKEN>
+{
+  "conversation_id": null,
+  "message": "Find vegetarian restaurants in Bengaluru"
+}
+```
+
+The response contains `conversation_id`, assistant `response`, and optional
+`confirmation_required`, `preview`, `cart`, and `order` fields.
+
+The agent uses the existing authenticated MCP endpoint and forwards the caller's
+bearer token. Conversations and pending previews are stored by user and
+conversation ID. A pending preview is only placed after a later explicit
+approval referring to that preview; ambiguous language and `maybe later` do not
+place the order.
 
 ## Deployment
 

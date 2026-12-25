@@ -29,6 +29,22 @@ FastAPI Commerce API <---- Gemini Genie Agent
 - `backend/app/mcp_server`: MCP tools and streamable HTTP transport.
 - `backend/app/guardrails`: allergen, diet, ownership, restaurant, and confirmation checks.
 
+## Gemini agent architecture
+
+`POST /api/chat` resolves the authenticated user and bearer token, creates or
+loads a user-owned conversation, and delegates reasoning to Gemini. Gemini only
+receives MCP-discovered function declarations and may call only the eight allowlisted
+MCP tools. The MCP client forwards the current user's bearer token and closes each
+Streamable HTTP session after use.
+
+Conversation messages and pending checkout previews are stored in SQLAlchemy
+tables. Pending checkout state is bound to both user and conversation, stores a
+confirmation ID hash, and contains the preview snapshot and expiry. A pending
+preview is only placed after deterministic backend approval detection and a direct
+MCP `place_order` call with `confirmed=true`. Cart or address changes invalidate
+the existing pending preview, and the secure commerce confirmation remains the
+final authority.
+
 ## Database schema
 
 Phase 1 defines:
