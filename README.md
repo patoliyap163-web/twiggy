@@ -17,15 +17,14 @@ MCP Python server using streamable HTTP.
 - Fresh evaluation users from `POST /api/eval/token`
 - Restaurant discovery and menu filtering
 - Authenticated carts, checkout previews, orders, and lifecycle tracking
+- Deterministic diet/allergen cart guardrails and high-value checkout acknowledgment
 - Authenticated MCP server foundation with Streamable HTTP at `/mcp`
 - MCP tools for discovery, menus, carts, checkout, tracking, and cancellation
 - Gemini-powered authenticated chat with persisted, user-owned conversations
 
 ## Planned features
 
-- User registration, login, and profiles
-- Frontend integration
-- Guardrails, evaluation report, and React frontend
+- Further frontend integration
 
 ## Technology stack
 
@@ -124,9 +123,12 @@ from the token's subject; clients cannot choose another user's profile id.
 {"diet":"veg","allergens":["peanuts"],"city":"Bengaluru","budget":500}
 ```
 
-The endpoint creates a new, distinct user for every request and returns exactly
-`{"token":"JWT_ACCESS_TOKEN"}`. Use that token as a bearer token with authenticated
-API/MCP operations. The generated user has no public signup credentials.
+All fields are optional. Defaults are `diet="veg"`, `allergens=[]`,
+`city="Bengaluru"`, and `budget=2000`; explicit `null` city/budget values use
+the same defaults because persisted profiles require both values. The endpoint
+creates a new, distinct user for every request and returns exactly
+`{"token":"JWT_ACCESS_TOKEN"}`. This standard access token works with authenticated
+API, chat, and MCP operations. The generated user has no public signup credentials.
 
 ## MCP client configuration
 
@@ -153,15 +155,23 @@ Available MCP tools:
 - `add_to_cart`: add a dish to the current user's cart.
 - `view_cart`: view the current user's cart.
 - `preview_order`: calculate and persist an expiring checkout preview.
+- `acknowledge_high_value_order`: separately acknowledge a high-value checkout warning.
 - `place_order`: place an order only with the returned confirmation ID and `confirmed=true`.
 - `track_order`: retrieve an owned order and its status.
 - `cancel_order`: cancel an eligible owned order.
+- `list_orders`: list orders owned by the authenticated user.
 
 Checkout previews are persistent database confirmations and expire after
 `CONFIRMATION_EXPIRY_SECONDS` (15 minutes by default). The raw confirmation ID
-is returned once to the MCP caller; only a SHA-256 hash is stored. `place_order`
+is returned once to the preview caller (REST or MCP); only a SHA-256 hash is stored. `place_order`
 requires explicit `confirmed=true` and a valid, unconsumed, unexpired preview.
-Cart, price, restaurant, address, and total changes invalidate stale previews.
+If the total exceeds ₹2,000 or the user's saved budget, the preview also requires a
+separate acknowledgment through `acknowledge_high_value_order` before the user can
+confirm placement. The user must then separately approve the same preview through
+`place_order`. The REST API exposes the equivalent
+`POST /api/orders/acknowledge-high-value` step. Cart, price, restaurant, address,
+and total changes invalidate stale previews; changes to the saved budget that
+alter the preview warning or high-value requirement also invalidate it.
 Local concurrency and replay protection are verified against SQLite. Live PostgreSQL integration testing remains outstanding for production deployment verification.
 
 Set `CHECKOUT_CONFIRMATION_ENCRYPTION_KEY` to a Fernet key generated with:
@@ -211,7 +221,10 @@ The agent uses the existing authenticated MCP endpoint and forwards the caller's
 bearer token. Conversations and pending previews are stored by user and
 conversation ID. A pending preview is only placed after a later explicit
 approval referring to that preview; ambiguous language and `maybe later` do not
-place the order.
+place the order. High-value previews require a distinct natural-language
+acknowledgment first, followed by a separate order approval.
+Gemini HTTP 429 and `RESOURCE_EXHAUSTED` responses are retried up to three times
+with 5-, 10-, and 20-second backoffs.
 
 ## Deployment
 
@@ -224,7 +237,14 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 ## Actual evaluation results
 
-No evaluation has been run yet.
+- Score: **3 / 40 passed**.
+- Passed intent IDs: 1, 3, 4.
+- Failed intent IDs: 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40.
+- Average tool calls: 0.2.
+- Average latency: 36.324 seconds.
+
+Run from `backend/` with `python scripts/run_eval.py`. The harness uses a 60-second per-intent timeout and defaults to a 3.5-second delay between intents; configure the delay with `EVAL_PACING_DELAY_SECONDS` or `--pacing-delay`.
+- Full per-intent diagnostics: `backend/evals/latest_report.json`.
 
 ## AI usage log
 

@@ -216,6 +216,20 @@ def test_each_evaluation_request_creates_a_fresh_user(client: TestClient):
     assert first_profile["default_budget"] == 650
 
 
+def test_evaluation_token_defaults_optional_profile_fields(client: TestClient):
+    response = client.post("/api/eval/token", json={})
+
+    assert response.status_code == 201
+    profile = client.get(
+        "/api/auth/me",
+        headers=auth_header(response.json()["token"]),
+    ).json()
+    assert profile["diet"] == "veg"
+    assert profile["allergens"] == []
+    assert profile["city"] == "Bengaluru"
+    assert profile["default_budget"] == 2000
+
+
 def test_evaluation_token_authenticates_against_me(client: TestClient):
     token = client.post(
         "/api/eval/token",

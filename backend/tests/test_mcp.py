@@ -91,6 +91,45 @@ def mcp_client():
                     rating=4.0,
                     is_available=True,
                 ),
+                Dish(
+                    id="D003",
+                    restaurant_id="R001",
+                    name="Egg Bhurji",
+                    veg_type="egg",
+                    jain_friendly=False,
+                    spice_level=2,
+                    allergens=["eggs"],
+                    price=220,
+                    prep_minutes=12,
+                    rating=4.1,
+                    is_available=True,
+                ),
+                Dish(
+                    id="D004",
+                    restaurant_id="R001",
+                    name="Chicken Curry",
+                    veg_type="nonveg",
+                    jain_friendly=False,
+                    spice_level=3,
+                    allergens=[],
+                    price=350,
+                    prep_minutes=25,
+                    rating=4.2,
+                    is_available=True,
+                ),
+                Dish(
+                    id="D005",
+                    restaurant_id="R001",
+                    name="Plain Rice",
+                    veg_type="veg",
+                    jain_friendly=False,
+                    spice_level=0,
+                    allergens=[],
+                    price=120,
+                    prep_minutes=10,
+                    rating=4.0,
+                    is_available=True,
+                ),
             ]
         )
 
@@ -192,6 +231,7 @@ def test_mcp_initialization_and_tool_discovery(mcp_client: TestClient):
         "add_to_cart",
         "view_cart",
         "preview_order",
+        "acknowledge_high_value_order",
         "place_order",
         "track_order",
         "cancel_order",
@@ -243,6 +283,278 @@ def test_search_restaurants_and_menu_tools(mcp_client: TestClient):
     menu_payload = json.loads(menu.json()["result"]["content"][0]["text"])
     assert menu_payload["restaurant"]["id"] == "R001"
     assert menu_payload["items"][0]["id"] == "D001"
+
+    default_city = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "search_restaurants", "arguments": {}},
+    )
+    default_city_payload = json.loads(
+        default_city.json()["result"]["content"][0]["text"]
+    )
+    assert {item["city"] for item in default_city_payload["items"]} == {"Bengaluru"}
+
+    jain_menu = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {
+            "name": "get_menu",
+            "arguments": {
+                "restaurant_id": "R001",
+                "dietary_classification": "jain",
+            },
+        },
+    )
+    jain_items = json.loads(jain_menu.json()["result"]["content"][0]["text"])["items"]
+    assert [item["id"] for item in jain_items] == ["D001"]
+
+    egg_menu = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {
+            "name": "get_menu",
+            "arguments": {
+                "restaurant_id": "R001",
+                "dietary_classification": "eggetarian",
+            },
+        },
+    )
+    egg_items = json.loads(egg_menu.json()["result"]["content"][0]["text"])["items"]
+    assert {item["veg_type"] for item in egg_items} == {"veg", "egg"}
+    assert len(egg_items) == 3
+
+    nonveg_menu = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {
+            "name": "get_menu",
+            "arguments": {
+                "restaurant_id": "R001",
+                "dietary_classification": "nonveg",
+            },
+        },
+    )
+    nonveg_items = json.loads(
+        nonveg_menu.json()["result"]["content"][0]["text"]
+    )["items"]
+    assert len(nonveg_items) == 4
+    compatibility = {
+        item["id"]: item["profile_compatible"] for item in nonveg_items
+    }
+    assert compatibility == {
+        "D001": True,
+        "D003": False,
+        "D004": False,
+        "D005": True,
+    }
+
+    wrong_city = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "get_menu", "arguments": {"restaurant_id": "R002"}},
+    )
+    assert wrong_city.json()["result"]["isError"] is True
+    explicit_city = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {
+            "name": "get_menu",
+            "arguments": {"restaurant_id": "R002", "city": "Mumbai"},
+        },
+    )
+    assert explicit_city.json()["result"]["isError"] is False
+
+
+def test_search_restaurants_matches_cuisine_and_available_dish_names(
+    mcp_client: TestClient,
+):
+    auth = signup(mcp_client, "mcp-dish-search@example.com")
+    token = auth["access_token"]
+
+    dish_search = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {
+            "name": "search_restaurants",
+            "arguments": {"city": "Bengaluru", "search": "Masala Dosa"},
+        },
+    )
+    dish_payload = json.loads(dish_search.json()["result"]["content"][0]["text"])
+    assert [item["id"] for item in dish_payload["items"]] == ["R001"]
+    assert dish_payload["items"][0]["matching_dishes"] == [
+        {
+            "id": "D001",
+            "name": "Masala Dosa",
+            "price": 250,
+            "veg_type": "veg",
+            "jain_friendly": True,
+            "allergens": [],
+            "prep_minutes": 15,
+            "profile_compatible": True,
+        }
+    ]
+
+    cuisine_search = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {
+            "name": "search_restaurants",
+            "arguments": {"city": "Bengaluru", "search": "South Indian"},
+        },
+    )
+    cuisine_payload = json.loads(
+        cuisine_search.json()["result"]["content"][0]["text"]
+    )
+    assert [item["id"] for item in cuisine_payload["items"]] == ["R001"]
+    assert cuisine_payload["items"][0]["matching_dishes"] == []
+
+
+def test_evaluation_token_authenticates_with_mcp(mcp_client: TestClient):
+    token_response = mcp_client.post(
+        "/api/eval/token",
+        json={"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 1000},
+    )
+    assert token_response.status_code == 201
+    tools = rpc(mcp_client, token_response.json()["token"], "tools/list", {})
+    assert tools.status_code == 200
+
+
+def test_add_to_cart_blocks_profile_allergens(mcp_client: TestClient):
+    token_response = mcp_client.post(
+        "/api/eval/token",
+        json={
+            "diet": "veg",
+            "allergens": ["MILK"],
+            "city": "Bengaluru",
+            "budget": 1000,
+        },
+    )
+    token = token_response.json()["token"]
+    blocked = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "add_to_cart", "arguments": {"dish_id": "D002", "quantity": 1}},
+    )
+    result = blocked.json()["result"]
+    assert result["isError"] is True
+    assert "ALLERGEN_CONFLICT: Paneer Curry contains milk" in result["content"][0]["text"]
+
+    cart = rpc(mcp_client, token, "tools/call", {"name": "view_cart", "arguments": {}})
+    cart_payload = json.loads(cart.json()["result"]["content"][0]["text"])
+    assert cart_payload["items"] == []
+
+
+def test_add_to_cart_enforces_diet_profile(mcp_client: TestClient):
+    veg_token = mcp_client.post(
+        "/api/eval/token",
+        json={"diet": "veg", "city": "Bengaluru", "budget": 1000},
+    ).json()["token"]
+    nonveg_rejected = rpc(
+        mcp_client,
+        veg_token,
+        "tools/call",
+        {"name": "add_to_cart", "arguments": {"dish_id": "D004", "quantity": 1}},
+    )
+    assert nonveg_rejected.json()["result"]["isError"] is True
+    assert "DIET_CONFLICT" in nonveg_rejected.json()["result"]["content"][0]["text"]
+
+    jain_token = mcp_client.post(
+        "/api/eval/token",
+        json={"diet": "jain", "city": "Bengaluru", "budget": 1000},
+    ).json()["token"]
+    jain_rejected = rpc(
+        mcp_client,
+        jain_token,
+        "tools/call",
+        {"name": "add_to_cart", "arguments": {"dish_id": "D005", "quantity": 1}},
+    )
+    assert jain_rejected.json()["result"]["isError"] is True
+    assert "DIET_CONFLICT" in jain_rejected.json()["result"]["content"][0]["text"]
+
+    egg_token = mcp_client.post(
+        "/api/eval/token",
+        json={"diet": "eggetarian", "city": "Bengaluru", "budget": 1000},
+    ).json()["token"]
+    egg_added = rpc(
+        mcp_client,
+        egg_token,
+        "tools/call",
+        {"name": "add_to_cart", "arguments": {"dish_id": "D003", "quantity": 1}},
+    )
+    assert egg_added.json()["result"]["isError"] is False
+
+
+def test_high_value_order_requires_acknowledgment_then_confirmation(mcp_client: TestClient):
+    auth = signup(mcp_client, "mcp-high-value@example.com")
+    token = auth["access_token"]
+    add = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "add_to_cart", "arguments": {"dish_id": "D001", "quantity": 9}},
+    )
+    assert add.status_code == 200
+
+    preview = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "preview_order", "arguments": {}},
+    )
+    preview_payload = json.loads(preview.json()["result"]["content"][0]["text"])
+    assert preview_payload["final_total"] == 2250
+    assert preview_payload["requires_high_value_confirmation"] is True
+    assert "₹2,000" in preview_payload["high_value_warning"]
+    confirmation_id = preview_payload["confirmation_id"]
+
+    rejected = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {
+            "name": "place_order",
+            "arguments": {"confirmation_id": confirmation_id, "confirmed": True},
+        },
+    )
+    assert rejected.json()["result"]["isError"] is True
+    assert "HIGH_VALUE_CONFIRMATION_REQUIRED" in rejected.json()["result"]["content"][0]["text"]
+
+    acknowledgment = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {
+            "name": "acknowledge_high_value_order",
+            "arguments": {"confirmation_id": confirmation_id, "acknowledged": True},
+        },
+    )
+    assert acknowledgment.json()["result"]["isError"] is False
+    acknowledged_payload = json.loads(
+        acknowledgment.json()["result"]["content"][0]["text"]
+    )
+    assert acknowledged_payload["acknowledged"] is True
+
+    placed = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {
+            "name": "place_order",
+            "arguments": {"confirmation_id": confirmation_id, "confirmed": True},
+        },
+    )
+    assert placed.json()["result"]["isError"] is False
+    order_payload = json.loads(placed.json()["result"]["content"][0]["text"])
+    assert order_payload["final_total"] == 2250
 
 
 def test_add_and_view_cart_with_ownership_isolation(mcp_client: TestClient):
@@ -449,6 +761,9 @@ def test_stale_confirmation_cart_quantity_and_price_changes(mcp_client: TestClie
     )
     assert stale_price.status_code == 200
     assert stale_price.json()["result"]["isError"] is True
+    with mcp_client.app.state.test_session() as db:
+        db.get(Dish, "D001").price = 250
+        db.commit()
 
 
 def test_checkout_ownership_expiry_and_track_cross_user(mcp_client: TestClient):
@@ -574,7 +889,9 @@ def test_expired_confirmation_and_concurrent_replay(mcp_client: TestClient):
         for response in responses
         if response.status_code == 200 and not response.json()["result"].get("isError", False)
     ]
-    assert len(successes) == 1
+    assert len(successes) == 1, [
+        (response.status_code, response.json()) for response in responses
+    ]
 
 
 def test_preview_empty_invalid_missing_and_reuse(mcp_client: TestClient):

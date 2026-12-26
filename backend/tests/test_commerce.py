@@ -99,7 +99,7 @@ def commerce_client(monkeypatch):
                     id="DCLOSED",
                     restaurant_id="RCLOSED",
                     name="Test Burger",
-                    veg_type="nonveg",
+                    veg_type="veg",
                     jain_friendly=False,
                     spice_level=1,
                     allergens=[],
@@ -213,9 +213,7 @@ def test_successful_order_snapshot_cart_clear_and_ownership(commerce_client: Tes
     assert preview.status_code == 200
     assert preview.json()["item_subtotal"] == 500
     assert preview.json()["final_total"] == 500
-    with commerce_client.app.state.test_session() as db:
-        user = db.get(User, first["user"]["id"])
-        _, confirmation_id = preview_confirmed_order(db, user)
+    confirmation_id = preview.json()["confirmation_id"]
     placed = commerce_client.post(
         "/api/orders",
         headers=h1,
@@ -236,6 +234,49 @@ def test_successful_order_snapshot_cart_clear_and_ownership(commerce_client: Tes
         assert order.items[0].subtotal == 500
     assert commerce_client.get(f"/api/orders/{order_id}", headers=h2).status_code == 404
     assert commerce_client.post(f"/api/orders/{order_id}/cancel", headers=h2).status_code == 404
+
+
+def test_saved_budget_requires_separate_acknowledgment(commerce_client: TestClient):
+    auth = signup(commerce_client, "high-value@example.com")
+    h = headers(auth["access_token"])
+    commerce_client.post(
+        "/api/cart/items",
+        headers=h,
+        json={"dish_id": "DTEST", "quantity": 3},
+    )
+
+    preview = commerce_client.post("/api/orders/preview", headers=h).json()
+    assert preview["final_total"] == 750
+    assert preview["requires_high_value_confirmation"] is True
+    assert "saved budget" in preview["high_value_warning"]
+
+    rejected = commerce_client.post(
+        "/api/orders",
+        headers=h,
+        json={"confirmation_id": preview["confirmation_id"], "confirmed": True},
+    )
+    assert rejected.status_code == 409
+    assert "HIGH_VALUE_CONFIRMATION_REQUIRED" in rejected.json()["detail"]
+    assert commerce_client.get("/api/cart", headers=h).json()["items"]
+
+    acknowledgment = commerce_client.post(
+        "/api/orders/acknowledge-high-value",
+        headers=h,
+        json={
+            "confirmation_id": preview["confirmation_id"],
+            "acknowledged": True,
+        },
+    )
+    assert acknowledgment.status_code == 200
+    assert acknowledgment.json()["acknowledged"] is True
+
+    placed = commerce_client.post(
+        "/api/orders",
+        headers=h,
+        json={"confirmation_id": preview["confirmation_id"], "confirmed": True},
+    )
+    assert placed.status_code == 201
+    assert commerce_client.get("/api/cart", headers=h).json()["items"] == []
 
 
 def test_status_transitions_and_cancel_rules(commerce_client: TestClient):

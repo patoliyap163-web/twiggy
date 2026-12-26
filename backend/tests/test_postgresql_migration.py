@@ -32,6 +32,9 @@ def test_postgresql_migration_is_idempotent_and_conditional():
     assert "DROP COLUMN confirmation_id" in (
         POSTGRES_PENDING_CHECKOUT_MIGRATION
     )
+    assert "ADD COLUMN high_value_acknowledged_at TIMESTAMPTZ" in (
+        POSTGRES_PENDING_CHECKOUT_MIGRATION
+    )
 
 
 def test_postgresql_migration_executes_once_per_startup_call():
@@ -73,6 +76,9 @@ def test_sqlite_existing_pending_schema_is_upgraded_and_repeatable(monkeypatch):
     with test_engine.begin() as connection:
         connection.execute(text("CREATE TABLE dishes (id TEXT PRIMARY KEY)"))
         connection.execute(
+            text("CREATE TABLE checkout_confirmations (id TEXT PRIMARY KEY)")
+        )
+        connection.execute(
             text(
                 "CREATE TABLE pending_checkouts "
                 "(id TEXT PRIMARY KEY, user_id TEXT, conversation_id TEXT, "
@@ -99,11 +105,16 @@ def test_sqlite_existing_pending_schema_is_upgraded_and_repeatable(monkeypatch):
             column["name"]
             for column in inspect(test_engine).get_columns("pending_checkouts")
         ]
+        confirmation_columns = [
+            column["name"]
+            for column in inspect(test_engine).get_columns("checkout_confirmations")
+        ]
         with test_engine.connect() as connection:
             count = connection.execute(
                 text("SELECT count(*) FROM pending_checkouts")
             ).scalar()
         assert "encrypted_confirmation_id" in columns
+        assert "high_value_acknowledged_at" in confirmation_columns
         assert count == 1
     finally:
         monkeypatch.setattr(database, "engine", original_engine)

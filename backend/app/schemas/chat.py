@@ -16,3 +16,4 @@ class ChatResponse(BaseModel):
     cart: dict | None = None
     order: dict | None = None
     orders: dict | None = None
+    tool_trace: list[dict] | None = None

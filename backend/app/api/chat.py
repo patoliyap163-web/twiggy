@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Header
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
@@ -24,6 +24,7 @@ async def chat(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+    eval_trace: bool = Header(default=False, alias="X-Eval-Trace"),
 ) -> ChatResponse:
     settings = get_settings()
     gemini = GeminiService(
@@ -37,8 +38,12 @@ async def chat(
         bearer_token=credentials.credentials,
         gemini=gemini,
         mcp=mcp,
+        eval_trace_enabled=eval_trace,
     )
-    return await service.process(payload.message, payload.conversation_id)
+    response = await service.process(payload.message, payload.conversation_id)
+    if eval_trace:
+        response.tool_trace = service.tool_trace
+    return response
 
 
 @router.post("/chat/stream")
@@ -47,6 +52,7 @@ async def chat_stream(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+    eval_trace: bool = Header(default=False, alias="X-Eval-Trace"),
 ):
     settings = get_settings()
     gemini = GeminiService(
@@ -60,6 +66,7 @@ async def chat_stream(
         bearer_token=credentials.credentials,
         gemini=gemini,
         mcp=mcp,
+        eval_trace_enabled=eval_trace,
     )
 
     async def event_stream():
@@ -68,6 +75,8 @@ async def chat_stream(
             payload.conversation_id,
         ):
             event_type = event.pop("type", "meta")
+            if eval_trace and event_type == "meta":
+                event["tool_trace"] = service.tool_trace
             yield f"event: {event_type}\n"
             yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
         yield "event: done\ndata: {}\n\n"

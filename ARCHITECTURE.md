@@ -33,7 +33,7 @@ FastAPI Commerce API <---- Gemini Genie Agent
 
 `POST /api/chat` resolves the authenticated user and bearer token, creates or
 loads a user-owned conversation, and delegates reasoning to Gemini. Gemini only
-receives MCP-discovered function declarations and may call only the eight allowlisted
+receives MCP-discovered function declarations and may call only the allowlisted
 MCP tools. The MCP client forwards the current user's bearer token and closes each
 Streamable HTTP session after use.
 
@@ -41,9 +41,10 @@ Conversation messages and pending checkout previews are stored in SQLAlchemy
 tables. Pending checkout state is bound to both user and conversation, stores a
 confirmation ID hash, and contains the preview snapshot and expiry. A pending
 preview is only placed after deterministic backend approval detection and a direct
-MCP `place_order` call with `confirmed=true`. Cart or address changes invalidate
-the existing pending preview, and the secure commerce confirmation remains the
-final authority.
+MCP `place_order` call with `confirmed=true`. High-value previews require a separate
+acknowledgment turn before the final approval turn. Cart or address changes
+invalidate the existing pending preview, and the secure commerce confirmation
+remains the final authority.
 
 ## Database schema
 
@@ -63,7 +64,8 @@ Phase 3 adds:
 - `carts` and `cart_items`: one cart per user, positive quantities, and unique dish lines.
 - `orders` and `order_items`: owner and restaurant relationships, immutable item price snapshots,
   delivery totals, timestamps, and lifecycle status constraints.
-- Confirmation entities remain pending for the later agent/MCP phase.
+- `checkout_confirmations`: expiring, one-use snapshots that bind checkout approval
+  and any high-value acknowledgment to the user's cart and profile budget.
 
 ## API communication
 
@@ -89,7 +91,9 @@ Implemented MCP tools are:
 - `add_to_cart`
 - `view_cart`
 - `preview_order`
+- `acknowledge_high_value_order`
 - `place_order`
+- `list_orders`
 - `track_order`
 - `cancel_order`
 
@@ -100,6 +104,12 @@ versioned and snapshot-hashed. Cart mutations invalidate outstanding confirmatio
 Profile address changes invalidate outstanding confirmations. Placement rechecks
 the full current checkout and re-locks or writes-locks the cart, so stale previews
 cannot race past cart changes.
+
+When a checkout total exceeds ₹2,000 or the user's saved budget, the preview
+contains a warning and requires a separate acknowledgment recorded against that
+confirmation. The order still requires a later explicit approval. Both steps
+revalidate the preview and the current budget; a stale preview cannot reuse an
+acknowledgment.
 
 Order placement and confirmation consumption occur in one SQLAlchemy transaction.
 An atomic conditional update consumes the confirmation only after the order and
@@ -126,15 +136,17 @@ bearer token.
 
 ## Confirmation flow
 
-Preview will create a short-lived, signed or database-backed confirmation id.
-Placement must validate ownership, expiry, restaurant, cart contents, and total
-before creating an order.
+Preview creates a short-lived database-backed confirmation ID. Placement validates
+ownership, expiry, restaurant, cart contents, totals, and any required high-value
+acknowledgment before creating an order.
 
 ## Guardrail implementation
 
-The backend will enforce diet compatibility, allergen exclusions, Jain rules,
-closed restaurants, order totals, confirmation ownership/expiry, and cross-user
-access independently of model instructions.
+The backend enforces diet compatibility, allergen exclusions, Jain rules, closed
+restaurants, order totals, high-value acknowledgment, confirmation ownership/expiry,
+and cross-user access independently of model instructions. Menu discovery applies
+correct Jain/eggetarian/vegetarian filtering and flags dishes that conflict with the
+authenticated profile.
 
 ## Technical trade-offs
 

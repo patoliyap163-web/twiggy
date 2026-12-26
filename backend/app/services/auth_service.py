@@ -62,9 +62,9 @@ def create_evaluation_user(
         email=f"evaluation-{identity.hex}@eval.twiggy.invalid",
         password=secrets.token_urlsafe(48),
         address="Evaluation address",
-        city=payload.city,
+        city=payload.city or "Bengaluru",
         diet=payload.diet.value,
         allergens=payload.allergens,
-        budget=payload.budget,
+        budget=payload.budget or 2000,
     )
     return user, create_access_token(user.id)

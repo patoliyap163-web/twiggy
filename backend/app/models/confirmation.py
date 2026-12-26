@@ -56,6 +56,9 @@ class CheckoutConfirmation(Base):
     consumed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    high_value_acknowledged_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     order_id: Mapped[str | None] = mapped_column(
         String(36),
         ForeignKey("orders.id", ondelete="SET NULL"),

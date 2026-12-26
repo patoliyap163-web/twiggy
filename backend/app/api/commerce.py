@@ -17,6 +17,7 @@ from app.schemas.commerce import (
     CheckoutPreview,
     CheckoutRequest,
     DishRead,
+    HighValueAcknowledgmentRequest,
     OrderRead,
     PaginatedDishes,
     PaginatedRestaurants,
@@ -24,10 +25,11 @@ from app.schemas.commerce import (
 )
 from app.services.commerce_service import (
     add_cart_item,
-    build_checkout,
+    acknowledge_high_value_confirmation,
     cancel_order,
     clear_cart,
-    place_order,
+    filter_dishes_by_diet,
+    preview_confirmed_order,
     read_cart,
     remove_cart_item,
     update_cart_item,
@@ -107,14 +109,15 @@ def restaurant_menu(
     if category:
         category_value = category.strip().casefold()
         if category_value in {"veg", "nonveg", "jain", "eggetarian"}:
-            if category_value == "jain":
-                query = query.where(Dish.jain_friendly.is_(True))
-            else:
-                query = query.where(Dish.veg_type == category_value)
+            query = filter_dishes_by_diet(
+                query, category_value, nonveg_all=False
+            )
         else:
             query = query.where(Dish.name.ilike(f"%{category.strip()}%"))
     if veg_type:
-        query = query.where(Dish.veg_type == veg_type)
+        query = filter_dishes_by_diet(
+            query, veg_type, nonveg_all=True
+        )
     if vegetarian:
         query = query.where(Dish.veg_type.in_(["veg", "jain", "eggetarian"]))
 
@@ -201,7 +204,11 @@ def preview_checkout(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> CheckoutPreview:
-    return build_checkout(db, user, payload.delivery_address)
+    preview, confirmation_id = preview_confirmed_order(
+        db, user, payload.delivery_address
+    )
+    preview.confirmation_id = confirmation_id
+    return preview
 
 
 @router.post("/orders", response_model=OrderRead, status_code=status.HTTP_201_CREATED)
@@ -223,6 +230,24 @@ def create_order(
         payload.confirmation_id,
         payload.confirmed,
     )
+
+
+@router.post("/orders/acknowledge-high-value")
+def acknowledge_high_value_order(
+    payload: HighValueAcknowledgmentRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, str | bool]:
+    confirmation = acknowledge_high_value_confirmation(
+        db,
+        user,
+        payload.confirmation_id,
+        payload.acknowledged,
+    )
+    return {
+        "acknowledged": confirmation.high_value_acknowledged_at is not None,
+        "message": "Acknowledgment recorded. Confirm the order separately to place it.",
+    }
 
 
 @router.get("/orders", response_model=list[OrderRead])

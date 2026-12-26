@@ -1,9 +1,11 @@
 import asyncio
+import hashlib
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 from google.genai import types
+from google.genai.errors import APIError
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -13,7 +15,7 @@ from app.agent.gemini_service import GeminiService
 from app.database import Base
 from app.models.conversation import Conversation, ConversationMessage, PendingCheckout
 from app.models.user import User
-from app.agent.conversation_service import _approval
+from app.agent.conversation_service import _approval, _high_value_acknowledgment
 from app.core.confirmation_crypto import encrypt_confirmation_id
 from app.core.confirmation_crypto import decrypt_confirmation_id
 from app.core.confirmation_crypto import ConfirmationEncryptionError
@@ -245,6 +247,77 @@ def test_sequential_search_tool_call(agent_db):
 
     assert result.response == "No restaurants matched that request."
     assert mcp.tool_calls == [("search_restaurants", {"city": "Bengaluru"})]
+
+
+def test_gemini_retries_resource_exhausted_with_backoff(agent_db, monkeypatch):
+    db, user = agent_db
+    service = AgentConversationService(
+        db,
+        user,
+        "agent-token",
+        FakeGemini([]),
+        FakeMCP(),
+    )
+    attempts = 0
+    delays = []
+
+    async def operation():
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise APIError(429, {"status": "RESOURCE_EXHAUSTED"})
+        return "response"
+
+    async def fake_sleep(delay):
+        delays.append(delay)
+
+    monkeypatch.setattr("app.agent.conversation_service.asyncio.sleep", fake_sleep)
+
+    result = asyncio.run(service._gemini_with_retry(operation))
+
+    assert result == "response"
+    assert attempts == 3
+    assert delays == [5, 10]
+
+
+def test_eval_trace_records_tool_result_and_redacts_confirmation_id(agent_db):
+    db, user = agent_db
+    mcp = FakeMCP(
+        calls={
+            "search_restaurants": {
+                "items": [],
+                "confirmation_id": "private-confirmation",
+            }
+        }
+    )
+    gemini = FakeGemini(
+        [
+            function_response("search_restaurants", {"city": "Bengaluru"}),
+            text_response("No restaurants matched."),
+        ]
+    )
+    service = AgentConversationService(
+        db,
+        user,
+        "agent-token",
+        gemini,
+        mcp,
+        eval_trace_enabled=True,
+    )
+
+    asyncio.run(service.process("Find restaurants", None))
+
+    assert service.tool_trace == [
+        {
+            "name": "search_restaurants",
+            "arguments": {"city": "Bengaluru"},
+            "result": {
+                "items": [],
+                "confirmation_id": "[redacted]",
+            },
+        }
+    ]
+    assert "private-confirmation" not in repr(service.tool_trace)
 
 
 def test_function_response_uses_gemini_supported_user_role(agent_db):
@@ -520,6 +593,84 @@ def test_approval_matching_rejects_quotes_questions_and_longer_unrelated_text():
     assert not _approval("yes, place my order because I am not asking")
 
 
+def test_high_value_acknowledgment_is_a_separate_chat_step(agent_db):
+    db, user = agent_db
+    conversation = Conversation(user_id=user.id)
+    db.add(conversation)
+    db.flush()
+    confirmation_id = "high-value-preview"
+    pending = PendingCheckout(
+        user_id=user.id,
+        conversation_id=conversation.id,
+        confirmation_hash=hashlib.sha256(
+            confirmation_id.encode("utf-8")
+        ).hexdigest(),
+        encrypted_confirmation_id=encrypt_confirmation_id(confirmation_id),
+        preview={
+            "final_total": 2500,
+            "confirmation_required": True,
+            "requires_high_value_confirmation": True,
+            "high_value_warning": "Separate acknowledgment required.",
+        },
+        expires_at=datetime.now(UTC) + timedelta(minutes=10),
+    )
+    db.add(pending)
+    db.commit()
+
+    mcp = FakeMCP(
+        calls={
+            "acknowledge_high_value_order": {"acknowledged": True},
+            "place_order": {"id": "ORDER1", "status": "PLACED"},
+        }
+    )
+    service = AgentConversationService(db, user, "agent-token", FakeGemini([]), mcp)
+
+    premature = asyncio.run(
+        service.process("Yes, place my order", conversation.id)
+    )
+    assert "separate acknowledgment" in premature.response.lower()
+    assert mcp.tool_calls == []
+
+    async def acknowledge_stream():
+        return [
+            event
+            async for event in service.process_stream(
+                "I acknowledge the high-value warning",
+                conversation.id,
+            )
+        ]
+
+    acknowledgment_events = asyncio.run(acknowledge_stream())
+    acknowledgment_text = "".join(
+        event["text"]
+        for event in acknowledgment_events
+        if event["type"] == "text"
+    )
+    acknowledgment_meta = next(
+        event for event in acknowledgment_events if event["type"] == "meta"
+    )
+    assert "order has not been placed" in acknowledgment_text.lower()
+    assert acknowledgment_meta["preview"]["high_value_acknowledged"] is True
+    assert [name for name, _ in mcp.tool_calls] == [
+        "acknowledge_high_value_order"
+    ]
+
+    placed = asyncio.run(service.process("Confirm order", conversation.id))
+    assert placed.order["id"] == "ORDER1"
+    assert [name for name, _ in mcp.tool_calls] == [
+        "acknowledge_high_value_order",
+        "place_order",
+    ]
+
+
+def test_high_value_acknowledgment_requires_explicit_language():
+    assert _high_value_acknowledgment("I acknowledge the high-value warning")
+    assert _high_value_acknowledgment("I understand the budget limit.")
+    assert not _high_value_acknowledgment("yes")
+    assert not _high_value_acknowledgment("I acknowledge the high-value warning?")
+    assert not _high_value_acknowledgment("'I acknowledge the high-value warning'")
+
+
 def test_prompt_injection_tool_content_is_not_executed(agent_db):
     db, user = agent_db
     mcp = FakeMCP(
@@ -672,6 +823,7 @@ def test_agent_dispatches_only_allowlisted_mcp_tools(agent_db):
         "add_to_cart",
         "view_cart",
         "preview_order",
+        "acknowledge_high_value_order",
         "place_order",
         "track_order",
         "cancel_order",
@@ -698,6 +850,7 @@ def test_agent_dispatches_only_allowlisted_mcp_tools(agent_db):
                 "final_total": 0,
             },
             "place_order": {"id": "ORDER1", "status": "PLACED"},
+            "acknowledge_high_value_order": {"acknowledged": True},
             "track_order": {"id": "ORDER1", "status": "PLACED"},
             "cancel_order": {"id": "ORDER1", "status": "CANCELLED"},
         },
@@ -722,6 +875,8 @@ def test_agent_dispatches_only_allowlisted_mcp_tools(agent_db):
 
     assert result.response == "All tool calls processed."
     assert [name for name, _ in mcp.tool_calls] == [
-        name for name in tool_names if name != "place_order"
+        name
+        for name in tool_names
+        if name not in {"place_order", "acknowledge_high_value_order"}
     ] + []
     assert not any(name == "place_order" for name, _ in mcp.tool_calls)

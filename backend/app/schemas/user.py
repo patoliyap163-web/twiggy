@@ -106,13 +106,13 @@ class UserUpdate(BaseModel):
 
 
 class EvaluationTokenRequest(BaseModel):
-    diet: Diet
+    diet: Diet = Diet.VEG
     allergens: list[Annotated[str, Field(min_length=1, max_length=64)]] = Field(
         default_factory=list,
         max_length=50,
     )
-    city: Annotated[str, Field(min_length=1, max_length=100)]
-    budget: Annotated[float, Field(gt=0, le=1_000_000)]
+    city: Annotated[str, Field(min_length=1, max_length=100)] | None = "Bengaluru"
+    budget: Annotated[int, Field(gt=0, le=1_000_000)] | None = 2000
 
     @field_validator("allergens")
     @classmethod
@@ -121,7 +121,9 @@ class EvaluationTokenRequest(BaseModel):
 
     @field_validator("city")
     @classmethod
-    def strip_city(cls, value: str) -> str:
+    def strip_city(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
         clean = value.strip()
         if not clean:
             raise ValueError("City cannot be empty")

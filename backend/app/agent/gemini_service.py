@@ -60,17 +60,17 @@ class GeminiService:
             temperature=0.2,
             tools=[tools] if tools is not None else None,
         )
+        stream = await asyncio.wait_for(
+            self.client.aio.models.generate_content_stream(
+                model=self.model,
+                contents=contents,
+                config=config,
+            ),
+            timeout=self.timeout_seconds,
+        )
 
         async def iterator():
-            try:
-                stream = await self.client.aio.models.generate_content_stream(
-                    model=self.model,
-                    contents=contents,
-                    config=config,
-                )
-                async for chunk in stream:
-                    yield chunk
-            except asyncio.TimeoutError:
-                raise
+            async for chunk in stream:
+                yield chunk
 
         return iterator()

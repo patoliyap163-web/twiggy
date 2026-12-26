@@ -87,6 +87,11 @@ class CheckoutRequest(BaseModel):
     confirmed: bool = False
 
 
+class HighValueAcknowledgmentRequest(BaseModel):
+    confirmation_id: str = Field(min_length=1, max_length=128)
+    acknowledged: bool
+
+
 class CheckoutLine(BaseModel):
     dish_id: str
     dish_name: str
@@ -96,6 +101,7 @@ class CheckoutLine(BaseModel):
 
 
 class CheckoutPreview(BaseModel):
+    confirmation_id: str | None = None
     restaurant_id: str
     restaurant_name: str
     delivery_address: str
@@ -103,6 +109,8 @@ class CheckoutPreview(BaseModel):
     item_subtotal: int
     delivery_fee: int = 0
     final_total: int
+    requires_high_value_confirmation: bool = False
+    high_value_warning: str | None = None
 
 
 class OrderItemRead(BaseModel):

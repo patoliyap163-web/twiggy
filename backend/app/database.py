@@ -58,6 +58,22 @@ BEGIN
                 DROP COLUMN confirmation_id;
         END IF;
     END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM information_schema.tables
+        WHERE table_schema = current_schema()
+          AND table_name = 'checkout_confirmations'
+    ) AND NOT EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'checkout_confirmations'
+          AND column_name = 'high_value_acknowledged_at'
+    ) THEN
+        ALTER TABLE checkout_confirmations
+            ADD COLUMN high_value_acknowledged_at TIMESTAMPTZ;
+    END IF;
 END
 $migration$;
 """
@@ -148,6 +164,22 @@ def ensure_schema_compatibility() -> None:
                         "ALTER TABLE pending_checkouts__migration "
                         "RENAME TO pending_checkouts"
                     )
+        confirmation_table = connection.exec_driver_sql(
+            "SELECT name FROM sqlite_master "
+            "WHERE type='table' AND name='checkout_confirmations'"
+        ).first()
+        if confirmation_table is not None:
+            confirmation_columns = connection.exec_driver_sql(
+                "PRAGMA table_info(checkout_confirmations)"
+            ).all()
+            if not any(
+                column[1] == "high_value_acknowledged_at"
+                for column in confirmation_columns
+            ):
+                connection.exec_driver_sql(
+                    "ALTER TABLE checkout_confirmations "
+                    "ADD COLUMN high_value_acknowledged_at DATETIME"
+                )
 
 
 def get_db() -> Iterator[Session]:

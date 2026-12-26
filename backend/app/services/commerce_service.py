@@ -29,10 +29,96 @@ LIFECYCLE = {
     "OUT_FOR_DELIVERY": "DELIVERED",
 }
 CANCELLABLE = {"PLACED", "ACCEPTED", "PREPARING"}
+HIGH_VALUE_THRESHOLD = 2000
 
 
 def conflict(detail: str) -> HTTPException:
     return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
+
+
+def dish_profile_conflicts(dish: Dish, user: User) -> list[dict[str, str]]:
+    conflicts: list[dict[str, str]] = []
+    diet = user.diet.casefold()
+    diet_conflict = (
+        (diet == "veg" and dish.veg_type.casefold() != "veg")
+        or (diet == "jain" and not dish.jain_friendly)
+        or (diet == "eggetarian" and dish.veg_type.casefold() == "nonveg")
+    )
+    if diet_conflict:
+        conflicts.append(
+            {
+                "code": "DIET_CONFLICT",
+                "message": (
+                    f"DIET_CONFLICT: {dish.name} is not compatible with your "
+                    f"saved {user.diet} diet"
+                ),
+            }
+        )
+
+    profile_allergens = {
+        allergen.strip().casefold()
+        for allergen in (user.allergens or [])
+        if allergen.strip()
+    }
+    matched_allergens = sorted(
+        {
+            allergen.strip().casefold()
+            for allergen in (dish.allergens or [])
+            if allergen.strip().casefold() in profile_allergens
+        }
+    )
+    if matched_allergens:
+        conflicts.append(
+            {
+                "code": "ALLERGEN_CONFLICT",
+                "message": (
+                    f"ALLERGEN_CONFLICT: {dish.name} contains "
+                    f"{', '.join(matched_allergens)}, which conflicts with your "
+                    "profile allergens"
+                ),
+            }
+        )
+    return conflicts
+
+
+def filter_dishes_by_diet(query, classification: str, *, nonveg_all: bool = True):
+    if classification == "jain":
+        return query.where(Dish.jain_friendly.is_(True))
+    if classification == "veg":
+        return query.where(Dish.veg_type == "veg")
+    if classification == "eggetarian":
+        return query.where(Dish.veg_type.in_(["veg", "egg"]))
+    if classification == "nonveg" and not nonveg_all:
+        return query.where(Dish.veg_type == "nonveg")
+    return query
+
+
+def _requires_high_value_confirmation(user: User, total: int) -> bool:
+    return total > HIGH_VALUE_THRESHOLD or (
+        user.default_budget is not None and total > user.default_budget
+    )
+
+
+def _high_value_warning(user: User, total: int) -> str | None:
+    if not _requires_high_value_confirmation(user, total):
+        return None
+    if total > HIGH_VALUE_THRESHOLD and total > user.default_budget:
+        return (
+            f"Order total ₹{total:,} exceeds the ₹{HIGH_VALUE_THRESHOLD:,} "
+            f"high-value threshold and your saved budget of "
+            f"₹{user.default_budget:,.0f}. "
+            "A separate acknowledgment is required before order confirmation."
+        )
+    if total > HIGH_VALUE_THRESHOLD:
+        return (
+            f"Order total ₹{total:,} exceeds the ₹{HIGH_VALUE_THRESHOLD:,} high-value "
+            "threshold. A separate acknowledgment is required before order confirmation."
+        )
+    return (
+        f"Order total ₹{total:,} exceeds your saved budget of "
+        f"₹{user.default_budget:,.0f}. A separate acknowledgment is required before "
+        "order confirmation."
+    )
 
 
 def _lock_cart(db: Session, cart: Cart) -> None:
@@ -84,6 +170,8 @@ def _checkout_snapshot(
         "item_subtotal": preview.item_subtotal,
         "delivery_fee": preview.delivery_fee,
         "final_total": preview.final_total,
+        "requires_high_value_confirmation": preview.requires_high_value_confirmation,
+        "high_value_warning": preview.high_value_warning,
         "items": [
             {
                 "dish_id": line.dish_id,
@@ -152,8 +240,18 @@ def add_cart_item(db: Session, user: User, dish_id: str, quantity: int) -> CartR
     restaurant = db.get(Restaurant, dish.restaurant_id)
     if restaurant is None:
         raise HTTPException(status_code=404, detail="Restaurant not found")
+    profile = db.scalar(
+        select(User)
+        .where(User.id == user.id)
+        .execution_options(populate_existing=True)
+    )
+    if profile is None or not profile.is_active:
+        raise HTTPException(status_code=401, detail="Authenticated user profile not found")
+    profile_conflicts = dish_profile_conflicts(dish, profile)
+    if profile_conflicts:
+        raise conflict(profile_conflicts[0]["message"])
 
-    cart = get_or_create_cart(db, user)
+    cart = get_or_create_cart(db, profile)
     _lock_cart(db, cart)
     current_restaurant, _, _ = cart_snapshot(db, cart)
     if current_restaurant is not None and current_restaurant != dish.restaurant_id:
@@ -170,7 +268,7 @@ def add_cart_item(db: Session, user: User, dish_id: str, quantity: int) -> CartR
     _invalidate_cart_confirmations(db, cart)
     db.commit()
     db.refresh(cart)
-    return read_cart(db, user)
+    return read_cart(db, profile)
 
 
 def update_cart_item(db: Session, user: User, item_id: str, quantity: int) -> CartRead:
@@ -266,6 +364,10 @@ def build_checkout(db: Session, user: User, delivery_address: str | None = None)
         item_subtotal=subtotal,
         delivery_fee=0,
         final_total=subtotal,
+        requires_high_value_confirmation=_requires_high_value_confirmation(
+            user, subtotal
+        ),
+        high_value_warning=_high_value_warning(user, subtotal),
     )
 
 
@@ -299,6 +401,97 @@ def preview_confirmed_order(db: Session, user: User, delivery_address: str | Non
     return preview, confirmation_id
 
 
+def _validated_confirmation(
+    db: Session,
+    user: User,
+    confirmation_id: str,
+    now: datetime,
+) -> tuple[Cart, CheckoutConfirmation, CheckoutPreview]:
+    cart = db.scalar(select(Cart).where(Cart.user_id == user.id))
+    if cart is None:
+        raise HTTPException(status_code=400, detail="Cart is empty")
+    _lock_cart(db, cart)
+
+    confirmation = db.scalar(
+        select(CheckoutConfirmation)
+        .where(
+            CheckoutConfirmation.confirmation_hash
+            == _hash_confirmation_id(confirmation_id.strip())
+        )
+        .with_for_update()
+    )
+    if confirmation is None:
+        raise HTTPException(status_code=404, detail="Confirmation is invalid")
+    if confirmation.user_id != user.id:
+        raise HTTPException(status_code=403, detail="Confirmation does not belong to this user")
+    if confirmation.consumed_at is not None:
+        raise HTTPException(status_code=409, detail="Confirmation has already been used")
+    expires_at = confirmation.expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=UTC)
+    if expires_at <= now:
+        raise HTTPException(status_code=410, detail="Confirmation has expired")
+    if cart.version != confirmation.cart_version:
+        raise HTTPException(status_code=409, detail="Cart has changed since checkout preview")
+
+    preview = build_checkout(db, user)
+    current_hash = _snapshot_hash(_checkout_snapshot(cart, preview))
+    if (
+        current_hash != confirmation.snapshot_hash
+        or preview.restaurant_id != confirmation.restaurant_id
+        or preview.delivery_address != confirmation.delivery_address
+        or preview.item_subtotal != confirmation.item_subtotal
+        or preview.delivery_fee != confirmation.delivery_fee
+        or preview.final_total != confirmation.final_total
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Checkout preview is stale; generate a new preview",
+        )
+    return cart, confirmation, preview
+
+
+def acknowledge_high_value_confirmation(
+    db: Session,
+    user: User,
+    confirmation_id: str,
+    acknowledged: bool,
+) -> CheckoutConfirmation:
+    if not acknowledged:
+        raise HTTPException(
+            status_code=422,
+            detail="Explicit high-value acknowledgment is required",
+        )
+    if not confirmation_id or not confirmation_id.strip():
+        raise HTTPException(status_code=422, detail="A valid confirmation ID is required")
+
+    now = datetime.now(UTC)
+    transaction = db.begin() if not db.in_transaction() else db.begin_nested()
+    try:
+        with transaction:
+            _, confirmation, preview = _validated_confirmation(
+                db, user, confirmation_id, now
+            )
+            if not preview.requires_high_value_confirmation:
+                raise HTTPException(
+                    status_code=409,
+                    detail="This checkout does not require high-value acknowledgment",
+                )
+            if confirmation.high_value_acknowledged_at is None:
+                confirmation.high_value_acknowledged_at = now
+                db.flush()
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
+    if db.in_transaction():
+        db.commit()
+    db.refresh(confirmation)
+    return confirmation
+
+
 def place_confirmed_order(
     db: Session,
     user: User,
@@ -313,54 +506,24 @@ def place_confirmed_order(
     if not confirmation_id or not confirmation_id.strip():
         raise HTTPException(status_code=422, detail="A valid confirmation ID is required")
 
-    confirmation_hash = _hash_confirmation_id(confirmation_id.strip())
     now = datetime.now(UTC)
 
     transaction = db.begin() if not db.in_transaction() else db.begin_nested()
     try:
         with transaction:
-            cart = db.scalar(select(Cart).where(Cart.user_id == user.id))
-            if cart is None:
-                raise HTTPException(status_code=400, detail="Cart is empty")
-            _lock_cart(db, cart)
-
-            confirmation = db.scalar(
-                select(CheckoutConfirmation)
-                .where(CheckoutConfirmation.confirmation_hash == confirmation_hash)
-                .with_for_update()
+            cart, confirmation, preview = _validated_confirmation(
+                db, user, confirmation_id, now
             )
-            if confirmation is None:
-                raise HTTPException(status_code=404, detail="Confirmation is invalid")
-            if confirmation.user_id != user.id:
-                raise HTTPException(status_code=403, detail="Confirmation does not belong to this user")
-            if confirmation.consumed_at is not None:
-                raise HTTPException(status_code=409, detail="Confirmation has already been used")
-            expires_at = confirmation.expires_at
-            if expires_at.tzinfo is None:
-                expires_at = expires_at.replace(tzinfo=UTC)
-            if expires_at <= now:
-                raise HTTPException(status_code=410, detail="Confirmation has expired")
-
-            if cart.version != confirmation.cart_version:
-                raise HTTPException(
-                    status_code=409,
-                    detail="Cart has changed since checkout preview",
-                )
-
-            preview = build_checkout(db, user)
-            current_snapshot = _checkout_snapshot(cart, preview)
-            current_hash = _snapshot_hash(current_snapshot)
             if (
-                current_hash != confirmation.snapshot_hash
-                or preview.restaurant_id != confirmation.restaurant_id
-                or preview.delivery_address != confirmation.delivery_address
-                or preview.item_subtotal != confirmation.item_subtotal
-                or preview.delivery_fee != confirmation.delivery_fee
-                or preview.final_total != confirmation.final_total
+                preview.requires_high_value_confirmation
+                and confirmation.high_value_acknowledged_at is None
             ):
                 raise HTTPException(
                     status_code=409,
-                    detail="Checkout preview is stale; generate a new preview",
+                    detail=(
+                        "HIGH_VALUE_CONFIRMATION_REQUIRED: acknowledge the high-value "
+                        "warning separately before placing this order"
+                    ),
                 )
 
             order = Order(

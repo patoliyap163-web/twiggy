@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 
 import jwt
 from pydantic import Field
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken, TokenVerifier
@@ -21,7 +21,10 @@ from app.models.restaurant import Restaurant
 from app.models.user import User
 from app.services.commerce_service import (
     add_cart_item,
+    acknowledge_high_value_confirmation,
     cancel_order,
+    dish_profile_conflicts,
+    filter_dishes_by_diet,
     place_confirmed_order,
     preview_confirmed_order,
     read_cart,
@@ -102,7 +105,7 @@ def _tool_error(error: Exception) -> ToolError:
 
 @mcp.tool(
     name="search_restaurants",
-    description="Search and filter seeded restaurants by city, cuisine, name, vegetarian availability, rating, and price band.",
+    description="Search and filter seeded restaurants by city, cuisine, restaurant name, or available dish name, as well as vegetarian availability, rating, and price band. City defaults to the authenticated user's saved city.",
 )
 def search_restaurants(
     city: Annotated[str | None, Field(min_length=1, max_length=100)] = None,
@@ -116,13 +119,26 @@ def search_restaurants(
     page_size: Annotated[int, Field(ge=1, le=100)] = 20,
 ) -> dict:
     with SessionLocal() as db:
+        user = _authenticated_user(db)
         query = select(Restaurant)
-        if city:
-            query = query.where(Restaurant.city.ilike(city.strip()))
+        requested_city = city.strip() if city else user.city
+        query = query.where(Restaurant.city.ilike(requested_city))
         if cuisine:
             query = query.where(Restaurant.cuisine.ilike(f"%{cuisine.strip()}%"))
         if search:
-            query = query.where(Restaurant.name.ilike(f"%{search.strip()}%"))
+            search_pattern = f"%{search.strip()}%"
+            dish_match = select(Dish.id).where(
+                Dish.restaurant_id == Restaurant.id,
+                Dish.is_available.is_(True),
+                Dish.name.ilike(search_pattern),
+            )
+            query = query.where(
+                or_(
+                    Restaurant.name.ilike(search_pattern),
+                    Restaurant.cuisine.ilike(search_pattern),
+                    dish_match.exists(),
+                )
+            )
         if min_rating is not None:
             query = query.where(Restaurant.rating >= min_rating)
         if vegetarian:
@@ -144,6 +160,33 @@ def search_restaurants(
                 .limit(page_size)
             )
         )
+        matching_dishes: dict[str, list[dict]] = {}
+        if search:
+            search_pattern = f"%{search.strip()}%"
+            for restaurant in restaurants:
+                dishes = db.scalars(
+                    select(Dish)
+                    .where(
+                        Dish.restaurant_id == restaurant.id,
+                        Dish.is_available.is_(True),
+                        Dish.name.ilike(search_pattern),
+                    )
+                    .order_by(Dish.name, Dish.id)
+                    .limit(5)
+                )
+                matching_dishes[restaurant.id] = [
+                    {
+                        "id": dish.id,
+                        "name": dish.name,
+                        "price": dish.price,
+                        "veg_type": dish.veg_type,
+                        "jain_friendly": dish.jain_friendly,
+                        "allergens": dish.allergens,
+                        "prep_minutes": dish.prep_minutes,
+                        "profile_compatible": not dish_profile_conflicts(dish, user),
+                    }
+                    for dish in dishes
+                ]
         return {
             "items": [
                 {
@@ -155,6 +198,11 @@ def search_restaurants(
                     "price_band": restaurant.price_band,
                     "is_open": restaurant.is_open,
                     "open_hours": restaurant.open_hours,
+                    **(
+                        {"matching_dishes": matching_dishes[restaurant.id]}
+                        if search
+                        else {}
+                    ),
                 }
                 for restaurant in restaurants
             ],
@@ -167,32 +215,36 @@ def search_restaurants(
 
 @mcp.tool(
     name="get_menu",
-    description="Get a restaurant menu, with optional name/category and dietary filters.",
+    description="Get a restaurant menu, defaulting to the authenticated user's saved city and flagging dishes that conflict with their saved diet or allergens.",
 )
 def get_menu(
     restaurant_id: Annotated[str, Field(min_length=1, max_length=16)],
+    city: Annotated[str | None, Field(min_length=1, max_length=100)] = None,
     category: Annotated[str | None, Field(min_length=1, max_length=255)] = None,
     dietary_classification: Literal["veg", "nonveg", "jain", "eggetarian"] | None = None,
     page: Annotated[int, Field(ge=1)] = 1,
     page_size: Annotated[int, Field(ge=1, le=100)] = 20,
 ) -> dict:
     with SessionLocal() as db:
+        user = _authenticated_user(db)
         restaurant = db.get(Restaurant, restaurant_id)
         if restaurant is None:
             raise ToolError("Restaurant not found")
+        requested_city = city.strip() if city else user.city
+        if restaurant.city.casefold() != requested_city.casefold():
+            raise ToolError("Restaurant not found in the requested city")
 
         query = select(Dish).where(Dish.restaurant_id == restaurant_id)
         if category:
             category_value = category.strip().casefold()
             if category_value in {"veg", "nonveg", "jain", "eggetarian"}:
-                if category_value == "jain":
-                    query = query.where(Dish.jain_friendly.is_(True))
-                else:
-                    query = query.where(Dish.veg_type == category_value)
+                query = filter_dishes_by_diet(
+                    query, category_value, nonveg_all=False
+                )
             else:
                 query = query.where(Dish.name.ilike(f"%{category.strip()}%"))
         if dietary_classification:
-            query = query.where(Dish.veg_type == dietary_classification)
+            query = filter_dishes_by_diet(query, dietary_classification)
 
         total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
         dishes = list(
@@ -220,6 +272,8 @@ def get_menu(
                     "spice_level": dish.spice_level,
                     "rating": dish.rating,
                     "prep_minutes": dish.prep_minutes,
+                    "profile_compatible": not dish_profile_conflicts(dish, user),
+                    "profile_conflicts": dish_profile_conflicts(dish, user),
                 }
                 for dish in dishes
             ],
@@ -232,7 +286,7 @@ def get_menu(
 
 @mcp.tool(
     name="add_to_cart",
-    description="Add a dish to the authenticated user's cart. Quantity and dish availability are validated.",
+    description="Add a dish to the authenticated user's cart after validating quantity, availability, saved diet, allergens, and single-restaurant cart rules.",
 )
 def add_to_cart(
     dish_id: Annotated[str, Field(min_length=1, max_length=16)],
@@ -293,7 +347,7 @@ def view_cart() -> dict:
 
 @mcp.tool(
     name="preview_order",
-    description="Create a persisted, expiring checkout confirmation preview. This never creates or clears an order. It requires the authenticated user's cart.",
+    description="Create a persisted, expiring checkout confirmation preview, including any required high-value warning. This never creates or clears an order.",
 )
 def preview_order() -> dict:
     with SessionLocal() as db:
@@ -322,12 +376,41 @@ def preview_order() -> dict:
             "item_subtotal": preview.item_subtotal,
             "delivery_fee": preview.delivery_fee,
             "final_total": preview.final_total,
+            "requires_high_value_confirmation": (
+                preview.requires_high_value_confirmation
+            ),
+            "high_value_warning": preview.high_value_warning,
+        }
+
+
+@mcp.tool(
+    name="acknowledge_high_value_order",
+    description="Record a separate explicit acknowledgment of a high-value checkout warning before order confirmation.",
+)
+def acknowledge_high_value_order(
+    confirmation_id: Annotated[str, Field(min_length=1, max_length=128)],
+    acknowledged: bool,
+) -> dict:
+    with SessionLocal() as db:
+        user = _authenticated_user(db)
+        try:
+            confirmation = acknowledge_high_value_confirmation(
+                db, user, confirmation_id, acknowledged
+            )
+        except Exception as error:
+            raise _tool_error(error) from None
+        return {
+            "acknowledged": confirmation.high_value_acknowledged_at is not None,
+            "message": (
+                "Acknowledgment recorded. The user must separately confirm the "
+                "order before it can be placed."
+            ),
         }
 
 
 @mcp.tool(
     name="place_order",
-    description="Place an order only with a valid, unexpired confirmation ID and confirmed=true after the user clearly approves the displayed preview.",
+    description="Place an order only with a valid, unexpired confirmation ID and confirmed=true after the user clearly approves the displayed preview. High-value orders also require a separately recorded acknowledgment.",
 )
 def place_order(
     confirmation_id: Annotated[str, Field(min_length=1, max_length=128)],
