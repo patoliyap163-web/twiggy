@@ -195,6 +195,7 @@ def test_mcp_initialization_and_tool_discovery(mcp_client: TestClient):
         "place_order",
         "track_order",
         "cancel_order",
+        "list_orders",
     } <= names
 
 
@@ -759,3 +760,53 @@ def test_clear_cart_restaurant_close_and_closed_order_rules(mcp_client: TestClie
     )
     assert stale_closed.status_code == 200
     assert stale_closed.json()["result"]["isError"] is True
+
+
+def test_list_orders_returns_owned_full_ids(mcp_client: TestClient):
+    auth = signup(mcp_client, "mcp-list-orders@example.com")
+    token = auth["access_token"]
+    with mcp_client.app.state.test_session() as db:
+        restaurant = db.get(Restaurant, "R001")
+        dish = db.get(Dish, "D001")
+        restaurant.is_open = True
+        dish.is_available = True
+        db.commit()
+
+    rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "add_to_cart", "arguments": {"dish_id": "D001", "quantity": 1}},
+    )
+    preview = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "preview_order", "arguments": {}},
+    )
+    confirmation_id = json.loads(
+        preview.json()["result"]["content"][0]["text"]
+    )["confirmation_id"]
+    placed = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "place_order", "arguments": {
+            "confirmation_id": confirmation_id,
+            "confirmed": True,
+        }},
+    )
+    placed_payload = json.loads(
+        placed.json()["result"]["content"][0]["text"]
+    )
+
+    listed = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "list_orders", "arguments": {}},
+    )
+    assert listed.status_code == 200
+    payload = json.loads(listed.json()["result"]["content"][0]["text"])
+    assert payload["total"] == 1
+    assert payload["orders"][0]["id"] == placed_payload["id"]

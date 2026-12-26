@@ -75,4 +75,49 @@ describe('frontend API service contracts', () => {
       message: 'Find food',
     })
   })
+
+  it('consumes streamed chat text and meta events', async () => {
+    const chunks = [
+      'event: text\ndata: {"text":"Hello"}\n\n',
+      'event: text\ndata: {"text":" from Genie"}\n\n',
+      'event: meta\ndata: {"conversation_id":"C1","confirmation_required":false}\n\n',
+      'event: done\ndata: {}\n\n',
+    ]
+    let index = 0
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      body: {
+        getReader() {
+          return {
+            read: vi.fn(async () => {
+              if (index >= chunks.length) return { done: true, value: undefined }
+              const value = new TextEncoder().encode(chunks[index])
+              index += 1
+              return { done: false, value }
+            }),
+          }
+        },
+      },
+    })
+    globalThis.localStorage = {
+      getItem: vi.fn(() => 'test-token'),
+      setItem: vi.fn(),
+      removeItem: vi.fn(),
+    }
+
+    const text = []
+    const metas = []
+    await chatService.stream(
+      { conversation_id: 'C1', message: 'Hello' },
+      {
+        onText: (chunk) => text.push(chunk),
+        onMeta: (meta) => metas.push(meta),
+      },
+    )
+
+    expect(text.join('')).toBe('Hello from Genie')
+    expect(metas).toEqual([
+      { conversation_id: 'C1', confirmation_required: false },
+    ])
+  })
 })

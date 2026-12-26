@@ -14,6 +14,7 @@ ALLOWED_MCP_TOOLS = {
     "place_order",
     "track_order",
     "cancel_order",
+    "list_orders",
 }
 
 

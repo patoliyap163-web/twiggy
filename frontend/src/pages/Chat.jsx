@@ -1,15 +1,25 @@
 import { Bot, Send, Sparkles } from 'lucide-react'
 import { useState } from 'react'
+import { useLocation } from 'react-router-dom'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 import Button from '../components/common/Button'
 import Card from '../components/common/Card'
 import { chatService } from '../services/chatService'
 
 export default function Chat() {
-  const [conversationId, setConversationId] = useState(null)
+  const location = useLocation()
+  const [conversationId, setConversationId] = useState(
+    () => localStorage.getItem('twiggy_chat_conversation_id'),
+  )
   const [messages, setMessages] = useState([
     { role: 'assistant', content: 'Hi, I’m Twiggy Genie. What would you like to eat today?' },
   ])
-  const [input, setInput] = useState('')
+  const [input, setInput] = useState(
+    location.state?.trackOrderId
+      ? `Track order with order id ${location.state.trackOrderId}`
+      : '',
+  )
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
@@ -22,20 +32,50 @@ export default function Chat() {
     setBusy(true)
     setError('')
     try {
-      const { data } = await chatService.send({
-        conversation_id: conversationId,
-        message,
-      })
-      setConversationId(data.conversation_id)
       setMessages((items) => [
         ...items,
-        {
-          role: 'assistant',
-          content: data.response,
-          preview: data.preview,
-          confirmationRequired: data.confirmation_required,
-        },
+        { role: 'assistant', content: '', streaming: true },
       ])
+      await chatService.stream({
+        conversation_id: conversationId,
+        message,
+      }, {
+        onText: (text) => {
+          setMessages((items) => {
+            const next = [...items]
+            const last = next[next.length - 1]
+            if (last?.streaming) {
+              next[next.length - 1] = {
+                ...last,
+                content: `${last.content}${text}`,
+              }
+            }
+            return next
+          })
+        },
+        onMeta: (data) => {
+          setConversationId(data.conversation_id)
+          localStorage.setItem(
+            'twiggy_chat_conversation_id',
+            data.conversation_id,
+          )
+          setMessages((items) => {
+            const next = [...items]
+            const last = next[next.length - 1]
+            if (last?.streaming) {
+              next[next.length - 1] = {
+                ...last,
+                streaming: false,
+                preview: data.preview,
+                confirmationRequired: data.confirmation_required,
+                order: data.order,
+                orders: data.orders,
+              }
+            }
+            return next
+          })
+        },
+      })
     } catch (requestError) {
       setError(requestError.response?.data?.detail || 'Twiggy Genie could not complete that request.')
     } finally {
@@ -55,12 +95,63 @@ export default function Chat() {
             <div key={`${message.role}-${index}`} className={`flex ${message.role === 'user' ? 'justify-end' : 'justify-start'}`}>
               <div className={`max-w-[82%] rounded-3xl px-5 py-3 text-sm leading-6 ${message.role === 'user' ? 'bg-forest text-white' : 'bg-[#edf3ef] text-ink'}`}>
                 {message.role === 'assistant' && <Bot className="mb-2 h-4 w-4 text-forest" />}
-                <p>{message.content}</p>
+                {message.role === 'assistant' ? (
+                  <div className="prose prose-sm max-w-none prose-p:my-2 prose-headings:my-3 prose-ul:my-2 prose-li:my-0 prose-a:text-forest prose-strong:text-ink prose-table:text-xs">
+                    <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                      {message.content}
+                    </ReactMarkdown>
+                  </div>
+                ) : (
+                  <p>{message.content}</p>
+                )}
                 {message.preview && (
                   <div className="mt-3 rounded-2xl bg-white/80 p-3 text-xs text-ink">
                     <p className="font-bold">Preview total: ₹{message.preview.final_total}</p>
                     {message.preview.restaurant && <p className="mt-1">{message.preview.restaurant.name}</p>}
                     {message.confirmationRequired && <p className="mt-2 font-bold text-orange">Confirm this exact preview before placement.</p>}
+                  </div>
+                )}
+                {message.order && message.order.id && message.order.status !== 'CANCELLED' && (
+                  <div className="mt-3 flex flex-col gap-2 rounded-2xl bg-white/80 p-3 text-xs text-ink">
+                    <p className="font-bold">
+                      Order #{message.order.id.slice(0, 8)}
+                    </p>
+                    <p className="break-all font-mono text-[10px] text-[#718078]">
+                      {message.order.id}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInput(`Track order with order id ${message.order.id}`)
+                      }}
+                      className="mt-1 rounded-full bg-forest px-3 py-2 text-xs font-bold text-white"
+                    >
+                      Track this order
+                    </button>
+                  </div>
+                )}
+                {message.orders?.orders?.length > 0 && (
+                  <div className="mt-3 space-y-2 rounded-2xl bg-white/80 p-3 text-xs text-ink">
+                    {message.orders.orders.map((order) =>
+                      order?.id && order.status !== 'CANCELLED' ? (
+                        <div key={order.id} className="flex items-center justify-between gap-3 border-b border-[#e7ece8] pb-2 last:border-b-0 last:pb-0">
+                          <div className="min-w-0">
+                            <p className="font-bold">Order #{order.id.slice(0, 8)}</p>
+                            <p className="mt-0.5 break-all font-mono text-[10px] text-[#718078]">{order.id}</p>
+                            <p className="mt-1 text-[#718078]">{order.status} · ₹{order.final_total}</p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setInput(`Track order with order id ${order.id}`)
+                            }}
+                            className="shrink-0 rounded-full bg-forest px-3 py-2 text-xs font-bold text-white"
+                          >
+                            Track
+                          </button>
+                        </div>
+                      ) : null,
+                    )}
                   </div>
                 )}
               </div>
@@ -69,7 +160,7 @@ export default function Chat() {
           {busy && <p className="text-sm text-[#718078]">Twiggy Genie is thinking...</p>}
           {error && <p className="rounded-2xl bg-red-50 px-4 py-3 text-sm text-red-700">{error}</p>}
         </div>
-        <form onSubmit={send} className="border-t border-[#e7ece8] p-4">
+        <form data-chat-form onSubmit={send} className="border-t border-[#e7ece8] p-4">
           <div className="flex gap-3 rounded-3xl border border-[#d9e1dc] bg-white p-2">
             <input value={input} onChange={(event) => setInput(event.target.value)} placeholder="Ask about restaurants, menus, or your cart..." className="min-w-0 flex-1 px-3 text-sm outline-none" />
             <Button type="submit" className="h-11 w-11 px-0" disabled={busy} aria-label="Send message"><Send className="h-4 w-4" /></Button>

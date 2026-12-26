@@ -288,6 +288,47 @@ def test_function_response_uses_gemini_supported_user_role(agent_db):
     assert result.response == "Search complete."
 
 
+def test_stream_preview_redacts_confirmation_id(agent_db):
+    db, user = agent_db
+    preview = {
+        "confirmation_id": "stream-confirmation-id",
+        "restaurant": {"id": "R001", "name": "Test"},
+        "delivery_address": "123 Agent Street",
+        "items": [],
+        "item_subtotal": 0,
+        "delivery_fee": 0,
+        "final_total": 0,
+    }
+
+    class StreamingGemini:
+        async def generate_stream(self, **_kwargs):
+            async def chunks():
+                yield function_response("preview_order", {})
+                yield text_response("Please approve the preview.")
+            return chunks()
+
+    mcp = FakeMCP(calls={"preview_order": preview})
+    service = AgentConversationService(
+        db,
+        user,
+        "agent-token",
+        StreamingGemini(),
+        mcp,
+    )
+
+    async def collect():
+        events = []
+        async for event in service.process_stream("Preview my checkout", None):
+            events.append(event)
+        return events
+
+    events = asyncio.run(collect())
+    meta = next(event for event in events if event.get("type") == "meta")
+    assert "confirmation_id" not in repr(meta)
+    assert meta["confirmation_required"] is True
+    assert meta["preview"]["confirmation_required"] is True
+
+
 def test_preview_requires_approval_before_place(agent_db):
     db, user = agent_db
     preview = {
@@ -589,6 +630,38 @@ def test_ambiguous_and_false_consent_never_place(agent_db):
     result = asyncio.run(service.process("Maybe later", conversation.id))
 
     assert "no order" in result.response.lower()
+
+
+def test_mixed_restaurant_cart_error_is_user_friendly(agent_db):
+    db, user = agent_db
+    mcp = FakeMCP()
+    mcp.tool_calls = []
+    mcp.calls = {}
+    error = RuntimeError(
+        "Cart already contains dishes from another restaurant"
+    )
+
+    async def call_tool(*, bearer_token, name, arguments):
+        mcp.tool_calls.append((name, arguments))
+        raise error
+
+    mcp.call_tool = call_tool
+    gemini = FakeGemini(
+        [
+            function_response("add_to_cart", {"dish_id": "D002", "quantity": 1}),
+            text_response(
+                "I can't mix restaurants in one order. Would you like to clear the cart?"
+            ),
+        ]
+    )
+    service = AgentConversationService(db, user, "agent-token", gemini, mcp)
+
+    result = asyncio.run(
+        service.process("Add a dish from another restaurant", None)
+    )
+
+    assert "can't mix" in result.response.lower()
+    assert not any(name == "preview_order" for name, _ in mcp.tool_calls)
 
 
 def test_agent_dispatches_only_allowlisted_mcp_tools(agent_db):

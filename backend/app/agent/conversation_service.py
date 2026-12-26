@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException, status
@@ -17,6 +18,7 @@ from app.core.confirmation_crypto import (
     decrypt_confirmation_id,
     encrypt_confirmation_id,
 )
+from app.config import get_settings
 from app.models.conversation import (
     Conversation,
     ConversationMessage,
@@ -53,6 +55,15 @@ Checkout is mandatory and explicit:
 3. Ask the user to approve the exact preview.
 4. Do not call place_order unless the backend has already established explicit approval.
 The deterministic backend will block any place_order call that lacks explicit approval.
+
+Cart rule:
+- A cart can contain dishes from one restaurant only.
+- If add_to_cart reports that the cart already contains dishes from another restaurant,
+  do not retry preview or place order. Explain politely that an order can contain
+  dishes from only one restaurant. Ask the user whether to keep the current restaurant
+  and remove the other item, or clear the cart and start a fresh one.
+- Never silently replace or discard cart items.
+- If the user asks for adding two dishes each from different resataurants, explain that only one restaurant can be ordered at a time and ask which restaurant or dish to keep.
 """
 
 
@@ -71,6 +82,28 @@ def _cancel(text: str) -> bool:
 
 def _confirmation_hash(confirmation_id: str) -> str:
     return hashlib.sha256(confirmation_id.encode("utf-8")).hexdigest()
+
+
+def _friendly_tool_error(name: str, error: RuntimeError | ValueError) -> dict:
+    text = str(error).strip()
+    lowered = text.lower()
+    if name == "add_to_cart" and (
+        "another restaurant" in lowered
+        or "multiple restaurants" in lowered
+    ):
+        return {
+            "error_code": "CART_SINGLE_RESTAURANT",
+            "error": (
+                "Your cart can contain dishes from one restaurant only. "
+                "Please choose one restaurant and add its dishes to a separate order."
+            ),
+            "message": (
+                "I can’t mix dishes from different restaurants in one order. "
+                "Would you like to keep the current cart and add only this restaurant’s "
+                "dishes, or clear the cart before starting again?"
+            ),
+        }
+    return {"error": text or "MCP tool call failed"}
 
 
 class AgentConversationService:
@@ -283,7 +316,7 @@ class AgentConversationService:
                             arguments=args,
                         )
                     except (RuntimeError, ValueError) as error:
-                        tool_result = {"error": str(error)}
+                        tool_result = _friendly_tool_error(name, error)
 
                     if name == "preview_order" and "confirmation_id" in tool_result:
                         confirmation_id = tool_result["confirmation_id"]
@@ -310,6 +343,7 @@ class AgentConversationService:
                             seconds=get_settings().confirmation_expiry_seconds
                         )
                         self._clear_pending(conversation)
+                        self.db.flush()
                         if preview_result is not None:
                             self.db.add(
                                 PendingCheckout(
@@ -327,7 +361,7 @@ class AgentConversationService:
                         cart_result = tool_result
                     elif name == "view_cart":
                         cart_result = tool_result
-                    elif name in {"track_order", "cancel_order"}:
+                    elif name in {"track_order", "cancel_order", "list_orders"}:
                         order_result = tool_result
 
                 try:
@@ -357,6 +391,286 @@ class AgentConversationService:
             order_result,
             confirmation_required,
         )
+
+    async def process_stream(
+        self,
+        message: str,
+        conversation_id: str | None,
+    ) -> AsyncIterator[dict]:
+        conversation = self._conversation(conversation_id)
+        self._add_message(conversation, "user", message)
+        self.db.commit()
+
+        pending = self._pending(conversation)
+        if pending is not None and _approval(message):
+            confirmation_id = self._pending_confirmation_id(pending)
+            if confirmation_id is None:
+                self._clear_pending(conversation)
+                text = "The pending preview is invalid and the order was not placed."
+                self._add_message(conversation, "assistant", text)
+                self.db.commit()
+                yield {"type": "text", "text": text}
+                yield {
+                    "type": "meta",
+                    "conversation_id": conversation.id,
+                    "confirmation_required": False,
+                    "preview": None,
+                    "cart": None,
+                    "order": None,
+                }
+                return
+            if _confirmation_hash(confirmation_id) != pending.confirmation_hash:
+                self._clear_pending(conversation)
+                text = "The pending preview is invalid and the order was not placed."
+                self._add_message(conversation, "assistant", text)
+                self.db.commit()
+                yield {"type": "text", "text": text}
+                yield {
+                    "type": "meta",
+                    "conversation_id": conversation.id,
+                    "confirmation_required": False,
+                    "preview": None,
+                    "cart": None,
+                    "order": None,
+                }
+                return
+            try:
+                order = await self.mcp.call_tool(
+                    bearer_token=self.bearer_token,
+                    name="place_order",
+                    arguments={
+                        "confirmation_id": confirmation_id,
+                        "confirmed": True,
+                    },
+                )
+            except (RuntimeError, ValueError) as error:
+                self._clear_pending(conversation)
+                self.db.commit()
+                text = f"The order was not placed: {error}"
+                self._add_message(conversation, "assistant", text)
+                self.db.commit()
+                yield {"type": "text", "text": text}
+                yield {
+                    "type": "meta",
+                    "conversation_id": conversation.id,
+                    "confirmation_required": False,
+                    "preview": pending.preview,
+                    "cart": None,
+                    "order": None,
+                }
+                return
+
+            self._clear_pending(conversation)
+            text = "Your order was placed successfully."
+            self._add_message(conversation, "assistant", text)
+            self.db.commit()
+            yield {"type": "text", "text": text}
+            yield {
+                "type": "meta",
+                "conversation_id": conversation.id,
+                "confirmation_required": False,
+                "preview": pending.preview,
+                "cart": None,
+                "order": order,
+            }
+            return
+
+        if pending is not None and _cancel(message):
+            self._clear_pending(conversation)
+            text = "I did not place the pending order and removed the current pending preview."
+            self._add_message(conversation, "assistant", text)
+            self.db.commit()
+            yield {"type": "text", "text": text}
+            yield {
+                "type": "meta",
+                "conversation_id": conversation.id,
+                "confirmation_required": False,
+                "preview": None,
+                "cart": None,
+                "order": None,
+            }
+            return
+
+        tools = await self.mcp.discover_tools(self.bearer_token)
+        declarations: list[types.FunctionDeclaration] = []
+        for tool in tools:
+            if isinstance(tool, types.FunctionDeclaration):
+                declarations.append(tool)
+            elif hasattr(tool, "inputSchema"):
+                declarations.append(
+                    types.FunctionDeclaration(
+                        name=tool.name,
+                        description=tool.description,
+                        parametersJsonSchema=tool.inputSchema,
+                    )
+                )
+
+        contents = self._history(conversation)
+        preview_result: dict | None = None
+        cart_result: dict | None = None
+        order_result: dict | None = None
+        confirmation_required = False
+        assistant_text_parts: list[str] = []
+
+        for _ in range(self.max_tool_iterations):
+            try:
+                stream = await self.gemini.generate_stream(
+                    system_instruction=SYSTEM_INSTRUCTION,
+                    contents=contents,
+                    declarations=declarations,
+                )
+            except Exception as error:
+                text = "The AI service is unavailable."
+                self._add_message(conversation, "assistant", text)
+                self.db.commit()
+                yield {"type": "text", "text": text}
+                yield {
+                    "type": "meta",
+                    "conversation_id": conversation.id,
+                    "confirmation_required": False,
+                    "preview": preview_result,
+                    "cart": cart_result,
+                    "order": order_result,
+                    "error": str(error),
+                }
+                return
+
+            function_calls = []
+            last_candidate = None
+            async for chunk in stream:
+                chunk_text = getattr(chunk, "text", None)
+                if chunk_text:
+                    assistant_text_parts.append(chunk_text)
+                    yield {"type": "text", "text": chunk_text}
+                chunk_calls = getattr(chunk, "function_calls", None)
+                if chunk_calls:
+                    function_calls.extend(chunk_calls)
+                try:
+                    if chunk.candidates:
+                        last_candidate = chunk.candidates[0].content
+                except Exception:
+                    pass
+
+            if not function_calls:
+                response_text = "".join(assistant_text_parts).strip()
+                if not response_text:
+                    response_text = "I could not produce a response. Please try again."
+                    yield {"type": "text", "text": response_text}
+                self._add_message(conversation, "assistant", response_text)
+                self.db.commit()
+                yield {
+                    "type": "meta",
+                    "conversation_id": conversation.id,
+                    "confirmation_required": confirmation_required,
+                    "preview": preview_result,
+                    "cart": cart_result,
+                    "order": order_result,
+                }
+                return
+
+            for function_call in function_calls:
+                name = getattr(function_call, "name", None)
+                raw_args = getattr(function_call, "args", None)
+                malformed_args = not isinstance(raw_args, dict)
+                args = dict(raw_args or {}) if isinstance(raw_args, dict) else {}
+
+                if name not in ALLOWED_MCP_TOOLS:
+                    tool_result = {"error": "Tool execution is not allowed"}
+                elif malformed_args:
+                    tool_result = {"error": "Malformed tool arguments"}
+                elif name == "place_order":
+                    tool_result = {
+                        "error": "Explicit approval is required before place_order.",
+                        "approval_required": True,
+                    }
+                    confirmation_required = True
+                else:
+                    try:
+                        tool_result = await self.mcp.call_tool(
+                            bearer_token=self.bearer_token,
+                            name=name,
+                            arguments=args,
+                        )
+                    except (RuntimeError, ValueError) as error:
+                        tool_result = _friendly_tool_error(name, error)
+
+                    if name == "preview_order" and "confirmation_id" in tool_result:
+                        confirmation_id = tool_result["confirmation_id"]
+                        confirmation_hash = _confirmation_hash(confirmation_id)
+                        try:
+                            encrypted_confirmation_id = encrypt_confirmation_id(
+                                confirmation_id
+                            )
+                        except ConfirmationEncryptionError as error:
+                            tool_result = {"error": str(error)}
+                            preview_result = None
+                        else:
+                            preview_result = {
+                                key: value
+                                for key, value in tool_result.items()
+                                if key != "confirmation_id"
+                            }
+                            preview_result["confirmation_required"] = True
+                            tool_result = preview_result
+                        expires_at = datetime.now(UTC) + timedelta(
+                            seconds=get_settings().confirmation_expiry_seconds
+                        )
+                        self._clear_pending(conversation)
+                        self.db.flush()
+                        if preview_result is not None:
+                            self.db.add(
+                                PendingCheckout(
+                                    user_id=self.user.id,
+                                    conversation_id=conversation.id,
+                                    confirmation_hash=confirmation_hash,
+                                    encrypted_confirmation_id=encrypted_confirmation_id,
+                                    preview=preview_result,
+                                    expires_at=expires_at,
+                                )
+                            )
+                            self.db.commit()
+                        confirmation_required = preview_result is not None
+                    elif name in {"add_to_cart", "view_cart"}:
+                        cart_result = tool_result
+                        if name == "add_to_cart":
+                            self._clear_pending(conversation)
+                            self.db.commit()
+                    elif name in {"track_order", "cancel_order", "list_orders"}:
+                        order_result = tool_result
+
+                if last_candidate is not None:
+                    contents.append(last_candidate.model_dump(exclude_none=True))
+                else:
+                    contents.append(
+                        types.Content(
+                            role="model",
+                            parts=[types.Part(function_call=function_call)],
+                        ).model_dump(exclude_none=True)
+                    )
+                contents.append(
+                    types.Content(
+                        role="user",
+                        parts=[
+                            types.Part.from_function_response(
+                                name=name or "malformed_call",
+                                response=tool_result,
+                            )
+                        ],
+                    ).model_dump(exclude_none=True)
+                )
+
+        text = "".join(assistant_text_parts).strip() or "The tool-call limit was reached."
+        self._add_message(conversation, "assistant", text)
+        self.db.commit()
+        yield {"type": "text", "text": text}
+        yield {
+            "type": "meta",
+            "conversation_id": conversation.id,
+            "confirmation_required": confirmation_required,
+            "preview": preview_result,
+            "cart": cart_result,
+            "order": order_result,
+        }
 
     async def process(self, message: str, conversation_id: str | None) -> ChatResponse:
         conversation = self._conversation(conversation_id)

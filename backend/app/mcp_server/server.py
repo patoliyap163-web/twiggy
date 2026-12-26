@@ -367,6 +367,52 @@ def place_order(
 
 
 @mcp.tool(
+    name="list_orders",
+    description="List all orders owned by the authenticated user with full order IDs and useful status/details.",
+)
+def list_orders() -> dict:
+    with SessionLocal() as db:
+        user = _authenticated_user(db)
+        orders = list(
+            db.scalars(
+                select(Order)
+                .where(Order.user_id == user.id)
+                .order_by(Order.created_at.desc())
+            )
+        )
+        result = []
+        for order in orders:
+            restaurant = db.get(Restaurant, order.restaurant_id)
+            result.append(
+                {
+                    "id": order.id,
+                    "status": order.status,
+                    "restaurant": {
+                        "id": restaurant.id if restaurant else order.restaurant_id,
+                        "name": restaurant.name if restaurant else None,
+                    },
+                    "delivery_address": order.delivery_address,
+                    "items": [
+                        {
+                            "dish_id": item.dish_id,
+                            "dish_name": item.dish_name,
+                            "quantity": item.quantity,
+                            "unit_price": item.unit_price,
+                            "subtotal": item.subtotal,
+                        }
+                        for item in order.items
+                    ],
+                    "item_subtotal": order.item_subtotal,
+                    "delivery_fee": order.delivery_fee,
+                    "final_total": order.final_total,
+                    "created_at": order.created_at.isoformat(),
+                    "updated_at": order.updated_at.isoformat(),
+                }
+            )
+        return {"orders": result, "total": len(result)}
+
+
+@mcp.tool(
     name="track_order",
     description="Retrieve an order only if it belongs to the authenticated user.",
 )

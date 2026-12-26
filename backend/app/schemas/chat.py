@@ -15,3 +15,4 @@ class ChatResponse(BaseModel):
     preview: dict | None = None
     cart: dict | None = None
     order: dict | None = None
+    orders: dict | None = None
