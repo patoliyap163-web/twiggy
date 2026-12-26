@@ -6,6 +6,8 @@ import remarkGfm from 'remark-gfm'
 import Button from '../components/common/Button'
 import Card from '../components/common/Card'
 import { chatService } from '../services/chatService'
+import { useCart } from '../context/useCart'
+import { useToast } from '../context/useToast'
 
 export default function Chat() {
   const location = useLocation()
@@ -21,7 +23,8 @@ export default function Chat() {
       : '',
   )
   const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
+  const { refreshCart } = useCart()
+  const showToast = useToast()
 
   const send = async (event) => {
     event.preventDefault()
@@ -30,7 +33,7 @@ export default function Chat() {
     setMessages((items) => [...items, { role: 'user', content: message }])
     setInput('')
     setBusy(true)
-    setError('')
+    let cartRefreshRequested = false
     try {
       setMessages((items) => [
         ...items,
@@ -74,10 +77,59 @@ export default function Chat() {
             }
             return next
           })
+          cartRefreshRequested = Boolean(data.cart || data.order)
+          if (data.cart_action) {
+            if (data.cart?.error) {
+              showToast(data.cart.error, 'error')
+            } else {
+              const actionMessages = {
+                add_to_cart: 'Items added to your cart.',
+                update_cart_item: 'Cart quantity updated.',
+                remove_from_cart: 'Item removed from your cart.',
+                clear_cart: 'Your cart is clear.',
+              }
+              showToast(actionMessages[data.cart_action] || 'Cart updated.')
+            }
+          }
+          if (cartRefreshRequested) refreshCart().catch(() => {})
+        },
+        onActivity: (activity) => {
+          setMessages((items) => {
+            const next = [...items]
+            const last = next[next.length - 1]
+            if (last?.streaming) {
+              const activities = last.activities || []
+              const existingIndex = activities.findIndex((entry) => entry.id === activity.id)
+              const updated = [...activities]
+              if (existingIndex === -1) updated.push(activity)
+              else updated[existingIndex] = activity
+              next[next.length - 1] = { ...last, activities: updated }
+            }
+            return next
+          })
         },
       })
     } catch (requestError) {
-      setError(requestError.response?.data?.detail || 'Twiggy Genie could not complete that request.')
+      const errorMessage =
+        requestError.response?.data?.detail ||
+        (requestError instanceof TypeError
+          ? 'Twiggy Genie is temporarily unavailable. Please try again in a moment.'
+          : requestError.message || 'Twiggy Genie could not complete that request.')
+      showToast(errorMessage, 'error')
+      setMessages((items) => {
+        const next = [...items]
+        const last = next[next.length - 1]
+        if (last?.streaming) {
+          next[next.length - 1] = {
+            ...last,
+            content: last.content
+              ? `${last.content}\n\n${errorMessage}`
+              : errorMessage,
+            streaming: false,
+          }
+        }
+        return next
+      })
     } finally {
       setBusy(false)
     }
@@ -104,11 +156,41 @@ export default function Chat() {
                 ) : (
                   <p>{message.content}</p>
                 )}
+                {message.activities?.length > 0 && (
+                  <div className="mt-3 space-y-1 rounded-2xl bg-white/80 p-3 text-xs text-[#53635b]">
+                    {message.activities.map((activity) => (
+                      <p key={activity.id} className="flex items-center gap-2">
+                        <span aria-hidden="true">
+                          {activity.status === 'running' ? '◌' : activity.status === 'failed' ? '!' : '✓'}
+                        </span>
+                        <span>{activity.tool}</span>
+                        <span className="ml-auto text-[#718078]">
+                          {activity.status === 'running' ? 'In progress' : activity.status === 'failed' ? 'Needs attention' : 'Done'}
+                        </span>
+                      </p>
+                    ))}
+                  </div>
+                )}
                 {message.preview && (
                   <div className="mt-3 rounded-2xl bg-white/80 p-3 text-xs text-ink">
-                    <p className="font-bold">Preview total: ₹{message.preview.final_total}</p>
-                    {message.preview.restaurant && <p className="mt-1">{message.preview.restaurant.name}</p>}
-                    {message.confirmationRequired && <p className="mt-2 font-bold text-orange">Confirm this exact preview before placement.</p>}
+                    <p className="font-bold">Checkout total: ₹{message.preview.final_total}</p>
+                    {message.preview.restaurants?.map((restaurant) => (
+                      <div key={restaurant.id || restaurant.restaurant_id} className="mt-2 border-t border-[#e7ece8] pt-2">
+                        <p className="font-semibold">{restaurant.name || restaurant.restaurant_name}</p>
+                        <ul className="mt-1 space-y-1 text-[#53635b]">
+                          {restaurant.items?.map((item) => (
+                            <li key={item.dish_id}>{item.quantity} × {item.dish_name} · ₹{item.subtotal}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    ))}
+                    {!message.preview.restaurants?.length && message.preview.restaurant && <p className="mt-1">{message.preview.restaurant.name}</p>}
+                    {message.preview.budget_confirmation_required && (
+                      <p className="mt-2 rounded-xl bg-orange/10 p-2 font-semibold">
+                        This total exceeds ₹{message.preview.budget_confirmation_threshold || 2000}. A separate budget acknowledgment is required before order approval.
+                      </p>
+                    )}
+                    {message.confirmationRequired && <p className="mt-2 font-bold text-orange">Review this exact preview before approving placement.</p>}
                   </div>
                 )}
                 {message.order && message.order.id && message.order.status !== 'CANCELLED' && (
@@ -158,7 +240,6 @@ export default function Chat() {
             </div>
           ))}
           {busy && <p className="text-sm text-[#718078]">Twiggy Genie is thinking...</p>}
-          {error && <p className="rounded-2xl bg-red-50 px-4 py-3 text-sm text-red-700">{error}</p>}
         </div>
         <form data-chat-form onSubmit={send} className="border-t border-[#e7ece8] p-4">
           <div className="flex gap-3 rounded-3xl border border-[#d9e1dc] bg-white p-2">

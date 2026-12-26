@@ -15,12 +15,28 @@ import { restaurantService } from './restaurantService'
 import { cartService } from './cartService'
 import { orderService } from './orderService'
 import { chatService } from './chatService'
+import { getCartErrorMessage } from '../utils/cartError'
 
 beforeEach(() => {
   vi.clearAllMocks()
 })
 
 describe('frontend API service contracts', () => {
+  it('turns saved diet conflicts into clear cart messages', () => {
+    const message = getCartErrorMessage({
+      response: {
+        status: 409,
+        data: {
+          detail:
+            "Dish 'Butter Chicken (Large)' is not compatible with your saved veg preference",
+        },
+      },
+    })
+
+    expect(message).toContain("doesn't match your saved vegetarian preference")
+    expect(message).toContain('update your dietary preference in Profile')
+  })
+
   it('uses actual authentication endpoints and payload fields', async () => {
     api.post.mockResolvedValue({ data: { access_token: 'token', user: { id: 'U1' } } })
     await authService.login({ email: 'test@example.com', password: 'password' })
@@ -48,6 +64,10 @@ describe('frontend API service contracts', () => {
       dish_id: 'D001',
       quantity: 2,
     })
+    await cartService.update('item-1', 3)
+    expect(api.put).toHaveBeenCalledWith('/api/cart/items/item-1', { quantity: 3 })
+    await cartService.remove('item-1')
+    expect(api.delete).toHaveBeenCalledWith('/api/cart/items/item-1')
   })
 
   it('uses order preview and confirmation-bearing placement fields', async () => {
@@ -60,10 +80,12 @@ describe('frontend API service contracts', () => {
     await orderService.place({
       confirmation_id: 'confirmation-id',
       confirmed: true,
+      budget_confirmed: true,
     })
     expect(api.post).toHaveBeenCalledWith('/api/orders', {
       confirmation_id: 'confirmation-id',
       confirmed: true,
+      budget_confirmed: true,
     })
   })
 
@@ -80,6 +102,7 @@ describe('frontend API service contracts', () => {
     const chunks = [
       'event: text\ndata: {"text":"Hello"}\n\n',
       'event: text\ndata: {"text":" from Genie"}\n\n',
+      'event: activity\ndata: {"id":"1","tool":"Searching restaurants","status":"completed"}\n\n',
       'event: meta\ndata: {"conversation_id":"C1","confirmation_required":false}\n\n',
       'event: done\ndata: {}\n\n',
     ]
@@ -107,11 +130,13 @@ describe('frontend API service contracts', () => {
 
     const text = []
     const metas = []
+    const activities = []
     await chatService.stream(
       { conversation_id: 'C1', message: 'Hello' },
       {
         onText: (chunk) => text.push(chunk),
         onMeta: (meta) => metas.push(meta),
+        onActivity: (activity) => activities.push(activity),
       },
     )
 
@@ -119,5 +144,21 @@ describe('frontend API service contracts', () => {
     expect(metas).toEqual([
       { conversation_id: 'C1', confirmation_required: false },
     ])
+    expect(activities).toEqual([
+      { id: '1', tool: 'Searching restaurants', status: 'completed' },
+    ])
+  })
+
+  it('replaces upstream server errors with a retry-friendly chat message', async () => {
+    globalThis.localStorage = { getItem: vi.fn(() => 'test-token') }
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 502,
+      json: vi.fn().mockResolvedValue({ detail: 'AI service unavailable' }),
+    })
+
+    await expect(
+      chatService.stream({ conversation_id: null, message: 'Hello' }),
+    ).rejects.toThrow('Twiggy Genie is temporarily unavailable. Please try again in a moment.')
   })
 })

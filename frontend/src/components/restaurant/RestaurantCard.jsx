@@ -21,8 +21,12 @@ export default function RestaurantCard({ restaurant }) {
             <h3 className="text-lg font-bold text-ink">{restaurant.name}</h3>
             <p className="mt-1 text-sm text-[#718078]">{restaurant.cuisine} · {restaurant.city}</p>
           </div>
-          <span className="rounded-full bg-sage px-2.5 py-1 text-xs font-bold text-forest">
-            {'₹'.repeat(restaurant.price_band)}
+          <span
+            title={`Relative price level ${restaurant.price_band} of 3`}
+            aria-label={`Relative price level ${restaurant.price_band} of 3`}
+            className="rounded-full bg-sage px-2.5 py-1 text-xs font-bold text-forest"
+          >
+            Price · {'₹'.repeat(restaurant.price_band)}
           </span>
         </div>
         <div className="mt-5 flex items-center justify-between">

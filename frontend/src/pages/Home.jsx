@@ -6,20 +6,24 @@ import RestaurantCard from '../components/restaurant/RestaurantCard'
 import { restaurantService } from '../services/restaurantService'
 import { useAsync } from '../hooks/useAsync'
 
+const PAGE_SIZE = 24
+
 export default function Home() {
   const [filters, setFilters] = useState({ search: '', city: '', cuisine: '', vegetarian: false })
   const [query, setQuery] = useState({})
+  const [page, setPage] = useState(1)
   const loadRestaurants = useCallback(
-    () => restaurantService.list({ ...query, page: 1, page_size: 24 }),
-    [query],
+    () => restaurantService.list({ ...query, page, page_size: PAGE_SIZE }),
+    [page, query],
   )
   const { data, loading, error, execute } = useAsync(
     loadRestaurants,
-    query,
+    `${page}:${JSON.stringify(query)}`,
   )
 
   const submit = (event) => {
     event.preventDefault()
+    setPage(1)
     setQuery({
       ...(filters.search && { search: filters.search }),
       ...(filters.city && { city: filters.city }),
@@ -56,12 +60,22 @@ export default function Home() {
       </section>
 
       <section className="mt-10">
-        <div className="mb-6 flex items-end justify-between">
+        <div className="mb-6 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
           <div>
             <p className="text-sm font-bold text-orange">Explore nearby</p>
             <h2 className="mt-1 text-2xl font-bold">Restaurants</h2>
           </div>
-          {data && <span className="text-sm text-[#718078]">{data.total} results</span>}
+          {data && (
+            <div className="text-right text-sm text-[#718078]">
+              <p>{data.total} restaurants · Price level: more ₹ symbols means a higher price band</p>
+              {data.total > 0 && (
+                <p className="mt-1">
+                  Showing {(data.page - 1) * data.page_size + 1}–
+                  {Math.min(data.page * data.page_size, data.total)} of {data.total}
+                </p>
+              )}
+            </div>
+          )}
         </div>
         {loading && <LoadingState label="Finding restaurants..." />}
         {!loading && error && <ErrorState message={error} onRetry={execute} />}
@@ -76,6 +90,27 @@ export default function Home() {
               <p className="mt-2 text-sm text-[#718078]">Try changing the city, cuisine, or search filters.</p>
             </div>
           )
+        )}
+        {!loading && !error && data?.pages > 1 && (
+          <nav aria-label="Restaurant pages" className="mt-8 flex items-center justify-center gap-4">
+            <button
+              type="button"
+              disabled={page <= 1}
+              onClick={() => setPage((current) => current - 1)}
+              className="rounded-full border border-[#d9e1dc] bg-white px-4 py-2 text-sm font-semibold text-forest disabled:opacity-40"
+            >
+              Previous
+            </button>
+            <span className="text-sm text-[#718078]">Page {data.page} of {data.pages}</span>
+            <button
+              type="button"
+              disabled={page >= data.pages}
+              onClick={() => setPage((current) => current + 1)}
+              className="rounded-full border border-[#d9e1dc] bg-white px-4 py-2 text-sm font-semibold text-forest disabled:opacity-40"
+            >
+              Next
+            </button>
+          </nav>
         )}
       </section>
     </div>

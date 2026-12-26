@@ -4,19 +4,30 @@ export const chatService = {
   send: (payload) => api.post('/api/chat', payload),
   stream: async (payload, handlers = {}) => {
     const token = localStorage.getItem('twiggy_access_token')
-    const response = await fetch(
-      `${import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'}/api/chat/stream`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'text/event-stream',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    let response
+    try {
+      response = await fetch(
+        `${import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'}/api/chat/stream`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify(payload),
         },
-        body: JSON.stringify(payload),
-      },
-    )
+      )
+    } catch {
+      throw new Error('Twiggy Genie is temporarily unavailable. Please try again in a moment.')
+    }
     if (!response.ok) {
+      if (response.status === 429) {
+        throw new Error('Twiggy Genie is busy right now. Please try again in a little while.')
+      }
+      if (response.status >= 500) {
+        throw new Error('Twiggy Genie is temporarily unavailable. Please try again in a moment.')
+      }
       let detail = 'Twiggy Genie could not complete that request.'
       try {
         const body = await response.json()
@@ -55,6 +66,7 @@ export const chatService = {
             const parsed = JSON.parse(data)
             if (event === 'text') handlers.onText?.(parsed.text || '')
             if (event === 'meta') handlers.onMeta?.(parsed)
+            if (event === 'activity') handlers.onActivity?.(parsed)
           } catch {
             handlers.onError?.('The response stream contained invalid data.')
           }

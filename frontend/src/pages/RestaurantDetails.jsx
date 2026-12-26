@@ -7,12 +7,16 @@ import LoadingState from '../components/common/LoadingState'
 import { restaurantService } from '../services/restaurantService'
 import { cartService } from '../services/cartService'
 import { useAsync } from '../hooks/useAsync'
+import { useCart } from '../context/useCart'
+import { useToast } from '../context/useToast'
+import { getCartErrorMessage } from '../utils/cartError'
 
 export default function RestaurantDetails() {
   const { restaurantId } = useParams()
   const [diet, setDiet] = useState('')
   const [adding, setAdding] = useState('')
-  const [cartMessage, setCartMessage] = useState('')
+  const { refreshCart } = useCart()
+  const showToast = useToast()
   const loadRestaurant = useCallback(
     () => restaurantService.get(restaurantId),
     [restaurantId],
@@ -32,12 +36,17 @@ export default function RestaurantDetails() {
 
   const addDish = async (dish) => {
     setAdding(dish.id)
-    setCartMessage('')
     try {
       await cartService.add(dish.id, 1)
-      setCartMessage(`${dish.name} added to your cart.`)
+      showToast(`${dish.name} added to your cart.`)
+      await refreshCart().catch(() => {
+        showToast('The dish was added, but the cart could not be refreshed.', 'error')
+      })
     } catch (error) {
-      setCartMessage(error.response?.data?.detail || 'Unable to add this dish.')
+      showToast(
+        getCartErrorMessage(error, 'Unable to add this dish right now. Please try again.'),
+        'error',
+      )
     } finally {
       setAdding('')
     }
@@ -57,29 +66,38 @@ export default function RestaurantDetails() {
             <div className="mt-4 flex flex-wrap gap-3 text-sm text-[#617069]">
               <span className="flex items-center gap-1.5"><Star className="h-4 w-4 fill-orange text-orange" /> {restaurant.rating}</span>
               <span className="flex items-center gap-1.5"><Clock3 className="h-4 w-4" /> {restaurant.open_hours}</span>
-              <span>{'₹'.repeat(restaurant.price_band)}</span>
+              <span
+                title={`Relative price level ${restaurant.price_band} of 3`}
+                aria-label={`Relative price level ${restaurant.price_band} of 3`}
+              >
+                Price · {'₹'.repeat(restaurant.price_band)}
+              </span>
             </div>
           </div>
           <span className={`w-fit rounded-full px-4 py-2 text-sm font-bold ${restaurant.is_open ? 'bg-white text-forest' : 'bg-[#f4dfd8] text-[#9b3e32]'}`}>
             {restaurant.is_open ? 'Open now' : 'Closed'}
           </span>
         </div>
+        {!restaurant.is_open && (
+            <p className="mt-3 text-sm font-semibold text-[#9b3e32]">
+              This restaurant is currently closed. Listed hours: {restaurant.open_hours}.
+            </p>
+        )}
       </section>
 
       <section className="mt-8">
         <div className="mb-5 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
           <h2 className="text-2xl font-bold">Menu</h2>
           <div className="flex gap-2 overflow-x-auto">
-            {[['', 'All'], ['veg', 'Vegetarian'], ['nonveg', 'Non-veg'], ['jain', 'Jain']].map(([value, label]) => (
+            {[['', 'All'], ['veg', 'Vegetarian'], ['egg', 'Egg'], ['nonveg', 'Non-veg'], ['jain', 'Jain']].map(([value, label]) => (
               <button key={label} type="button" onClick={() => setDiet(value)} className={`rounded-full px-4 py-2 text-sm font-bold ${diet === value ? 'bg-forest text-white' : 'border border-[#d9e1dc] bg-white text-forest'}`}>{label}</button>
             ))}
           </div>
         </div>
-        {cartMessage && <p className="mb-4 rounded-2xl bg-sage px-4 py-3 text-sm font-semibold text-forest">{cartMessage}</p>}
         {menuState.error && <ErrorState message={menuState.error} onRetry={menuState.execute} />}
         {!menuState.error && menuState.data?.items?.length ? (
           <div className="grid gap-4 md:grid-cols-2">
-            {menuState.data.items.map((dish) => <DishCard key={dish.id} dish={dish} busy={adding === dish.id} onAdd={addDish} />)}
+            {menuState.data.items.map((dish) => <DishCard key={dish.id} dish={dish} busy={adding === dish.id} restaurantOpen={restaurant.is_open} onAdd={addDish} />)}
           </div>
         ) : !menuState.loading ? (
           <div className="rounded-4xl border border-dashed border-[#d9e1dc] bg-white px-6 py-14 text-center">
