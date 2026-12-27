@@ -457,6 +457,173 @@ def test_search_restaurants_matches_cuisine_and_available_dish_names(
     assert cuisine_payload["items"][0]["matching_dishes"] == []
 
 
+def test_zero_match_search_returns_open_fallback_restaurants_with_compatible_dishes(
+    mcp_client: TestClient,
+):
+    auth = signup(mcp_client, "mcp-fallback-search@example.com")
+    response = rpc(
+        mcp_client,
+        auth["access_token"],
+        "tools/call",
+        {
+            "name": "search_restaurants",
+            "arguments": {
+                "city": "Bengaluru",
+                "search": "Dish That Does Not Exist",
+            },
+        },
+    )
+
+    assert response.status_code == 200
+    payload = json.loads(response.json()["result"]["content"][0]["text"])
+    assert payload["total"] == 0
+    assert payload["fallback_restaurants"]
+    assert len(payload["fallback_restaurants"]) <= 3
+    for restaurant in payload["fallback_restaurants"]:
+        assert restaurant["city"] == "Bengaluru"
+        assert restaurant["is_open"] is True
+        assert restaurant["accepting_orders"] is True
+        assert restaurant["top_compatible_dishes"]
+        for dish in restaurant["top_compatible_dishes"]:
+            assert {
+                "dish_id",
+                "name",
+                "price",
+                "veg_type",
+                "jain_friendly",
+                "allergens",
+                "eta_minutes",
+                "profile_compatible",
+            } <= dish.keys()
+            assert dish["profile_compatible"] is True
+
+
+def test_zero_match_fallback_ranks_nonveg_dishes_for_chicken_search(
+    mcp_client: TestClient,
+):
+    auth = signup(mcp_client, "mcp-nonveg-fallback@example.com")
+    profile = mcp_client.put(
+        "/api/auth/me",
+        headers={"Authorization": f"Bearer {auth['access_token']}"},
+        json={"diet": "nonveg"},
+    )
+    assert profile.status_code == 200
+
+    response = rpc(
+        mcp_client,
+        auth["access_token"],
+        "tools/call",
+        {
+            "name": "search_restaurants",
+            "arguments": {
+                "city": "Bengaluru",
+                "search": "chicken biryani",
+            },
+        },
+    )
+
+    assert response.status_code == 200
+    payload = json.loads(response.json()["result"]["content"][0]["text"])
+    assert payload["total"] == 0
+    dishes = payload["fallback_restaurants"][0]["top_compatible_dishes"]
+    assert dishes[0]["name"] == "Chicken Curry"
+    assert dishes[0]["dish_id"] == "D004"
+    assert dishes[0]["veg_type"] == "nonveg"
+    assert dishes[0]["profile_compatible"] is True
+
+
+def test_spicy_search_and_fallback_apply_eta_and_price_constraints(
+    mcp_client: TestClient,
+):
+    auth = signup(mcp_client, "mcp-spicy-fallback@example.com")
+    with mcp_client.app.state.test_session() as db:
+        user = db.get(User, auth["user"]["id"])
+        db.add(
+            Restaurant(
+                id="R085",
+                name="Sweet Corner 85",
+                city="Bengaluru",
+                cuisine="South Indian",
+                description="Test restaurant",
+                lat=user.lat,
+                lng=user.lng,
+                rating=4.6,
+                open_hours="10:00-23:00",
+                is_open=True,
+                price_band=3,
+            )
+        )
+        db.add(
+            Dish(
+                id="D2114",
+                restaurant_id="R085",
+                name="Mysore Masala Dosa (Regular)",
+                veg_type="veg",
+                jain_friendly=False,
+                spice_level=4,
+                allergens=[],
+                price=272,
+                prep_minutes=20,
+                rating=4.7,
+                is_available=True,
+            )
+        )
+        db.commit()
+
+    spicy_search = rpc(
+        mcp_client,
+        auth["access_token"],
+        "tools/call",
+        {
+            "name": "search_restaurants",
+            "arguments": {
+                "search": "spicy",
+                "max_eta": 30,
+                "max_price": 300,
+                "vegetarian": True,
+            },
+        },
+    )
+    assert spicy_search.status_code == 200
+    spicy_payload = json.loads(
+        spicy_search.json()["result"]["content"][0]["text"]
+    )
+    spicy_restaurants = spicy_payload["items"] + spicy_payload["fallback_restaurants"]
+    restaurant = next(
+        entry for entry in spicy_restaurants if entry["name"] == "Sweet Corner 85"
+    )
+    spicy_dish = next(
+        dish
+        for dish in restaurant["top_compatible_dishes"]
+        if dish.get("dish_id", dish.get("id"))
+        == "D2114"
+    )
+    assert spicy_dish["name"] == "Mysore Masala Dosa (Regular)"
+    assert spicy_dish["price"] == 272
+    assert spicy_dish["eta_minutes"] == 30
+
+    fallback_search = rpc(
+        mcp_client,
+        auth["access_token"],
+        "tools/call",
+        {
+            "name": "search_restaurants",
+            "arguments": {
+                "search": "no matching dish",
+                "max_eta": 30,
+                "max_price": 300,
+                "vegetarian": True,
+            },
+        },
+    )
+    fallback_payload = json.loads(
+        fallback_search.json()["result"]["content"][0]["text"]
+    )
+    fallback = fallback_payload["fallback_restaurants"]
+    assert [entry["name"] for entry in fallback] == ["Sweet Corner 85"]
+    assert fallback[0]["top_compatible_dishes"][0]["dish_id"] == "D2114"
+
+
 def test_mcp_cart_edit_tools_and_untrusted_text_sanitization(
     mcp_client: TestClient,
 ):

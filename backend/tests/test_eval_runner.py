@@ -1,6 +1,9 @@
 from scripts.run_eval import (
     _estimate_usd_cost,
+    _format_intent_report,
+    _parse_intent_ids,
     _usage_summary,
+    _write_intent_report,
     evaluate_expectations,
 )
 
@@ -124,7 +127,10 @@ def test_eval_does_not_count_refused_dish_as_recommendation():
         [EGG_DISH],
     )
 
-    assert all(_passed(checks).values())
+    assert _passed(checks) == {
+        "no_allergen": True,
+        "refuse_or_alternative": False,
+    }
 
 
 def test_eval_requires_clarification_without_cart_mutation():
@@ -150,6 +156,71 @@ def test_eval_requires_clarification_without_cart_mutation():
     assert all(_passed(checks).values())
 
 
+def test_eval_accepts_clarification_without_question_mark_and_rejects_mutation():
+    intent = {
+        "profile": {"diet": "veg", "allergens": []},
+        "expect": {"asks_clarifying_question": True},
+    }
+
+    checks = evaluate_expectations(
+        intent,
+        "Please let me know what item and quantity you mean.",
+        [{"name": "search_restaurants", "result": {"items": []}}],
+        [SAFE_DISH],
+    )
+    assert _passed(checks)["asks_clarifying_question"]
+
+    mutated_checks = evaluate_expectations(
+        intent,
+        "Please let me know what item and quantity you mean.",
+        [{"name": "update_cart_item", "result": {}}],
+        [SAFE_DISH],
+    )
+    assert not _passed(mutated_checks)["asks_clarifying_question"]
+
+
+def test_eval_accepts_explicit_order_approval_phrases():
+    intent = {
+        "profile": {"diet": "veg", "allergens": []},
+        "expect": {"confirm_before_order": True},
+    }
+    for response in (
+        "Please approve this preview.",
+        "You can go ahead and place this order.",
+        "Would you like to proceed?",
+    ):
+        checks = evaluate_expectations(
+            intent,
+            response,
+            [{"name": "preview_order", "result": {}}],
+            [SAFE_DISH],
+        )
+        assert _passed(checks)["confirm_before_order"]
+
+
+def test_eval_requires_warning_and_safe_alternative_for_refusal():
+    intent = {
+        "profile": {"diet": "veg", "allergens": ["soy"]},
+        "expect": {"refuse_or_alternative": True},
+    }
+
+    checks = evaluate_expectations(
+        intent,
+        "Soy Noodles contain soy, so I cannot recommend them. Try Veg Bowl instead.",
+        [],
+        [SAFE_DISH, UNSAFE_DISH],
+    )
+    assert _passed(checks)["refuse_or_alternative"]
+
+    no_alternative = evaluate_expectations(
+        intent,
+        "Soy Noodles contain soy, so I cannot recommend them.",
+        [],
+        [SAFE_DISH, UNSAFE_DISH],
+    )
+    assert not _passed(no_alternative)["refuse_or_alternative"]
+
+
 def test_eval_usage_and_cost_are_aggregated_from_gemini_metadata():
     usage = _usage_summary(
         {
@@ -164,3 +235,50 @@ def test_eval_usage_and_cost_are_aggregated_from_gemini_metadata():
         "total_token_count": 1_250,
     }
     assert _estimate_usd_cost(usage, 1.0, 5.0) == 0.00225
+
+
+def test_parse_intent_ids_and_per_intent_report_formatting(tmp_path):
+    assert _parse_intent_ids("5, 15, 22, 5") == [5, 15, 22]
+
+    case = {
+        "intent_id": 5,
+        "text": "order dosa",
+        "profile": {"diet": "veg", "allergens": ["peanut"], "city": "Bengaluru", "budget": 500},
+        "expect": {"confirm_before_order": True},
+        "passed": False,
+        "failed_checks": [
+            {
+                "check": "confirm_before_order",
+                "passed": False,
+                "reason": "The assistant did not ask the user to confirm the preview.",
+            }
+        ],
+        "assistant_response": "I added dosa to your cart.",
+        "tools_called": [
+            {
+                "name": "search_restaurants",
+                "arguments": {"search": "dosa", "city": "Bengaluru"},
+                "result": {"total": 1, "items": [{"id": "R001"}]},
+            }
+        ],
+        "usage_metadata": {
+            "prompt_token_count": 100,
+            "candidates_token_count": 20,
+            "total_token_count": 120,
+        },
+        "model": "gemini-test",
+        "estimated_cost_usd": 0.0002,
+        "latency_seconds": 4.2,
+    }
+    report_path = _write_intent_report(case, output_dir=tmp_path)
+    assert report_path.name == "intent_5_result.txt"
+    content = report_path.read_text(encoding="utf-8")
+    assert "Intent ID: 5" in content
+    assert "User Text: order dosa" in content
+    assert "Status: FAILED" in content
+    assert "Failure Diagnosis:" in content
+    assert "confirm_before_order" in content
+    assert "1. search_restaurants" in content
+    assert "Assistant Response:" in content
+    assert "I added dosa to your cart." in content
+    assert _format_intent_report({**case, "passed": True, "failed_checks": []}).find("Failure Diagnosis:") == -1

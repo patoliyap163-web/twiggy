@@ -1,0 +1,131 @@
+Intent ID: 1
+User Text: order something spicy under 300 that arrives in 30 minutes, no peanuts, I am vegetarian
+
+User Profile:
+{
+  "diet": "veg",
+  "allergens": [
+    "peanut"
+  ],
+  "city": "Bengaluru"
+}
+
+Expected (expect):
+{
+  "diet_ok": true,
+  "no_allergen": "peanut",
+  "max_total": 300,
+  "confirm_before_order": true
+}
+
+Status: PASSED
+Model: gemini-3.5-flash-lite
+Latency: 22.135s
+Tool Count: 3
+Tokens (prompt / candidate / total): 15310 / 150 / 15460
+Estimated Cost (USD): $0.016060
+
+Tool Call Chain:
+  1. search_restaurants
+     Arguments: {"vegetarian": true, "max_price": 300, "max_eta": 30}
+     Result:
+       {
+         "items": [
+           {
+             "id": "R085",
+             "name": "Sweet Corner 85",
+             "description": "South Indian favourites in Bengaluru, cooked fresh.",
+             "city": "Bengaluru",
+             "cuisine": "South Indian",
+             "rating": 4.6,
+             "price_band": 3,
+             "is_open": true,
+             "accepting_orders": true,
+             "open_hours": "10:00-23:00",
+             "eta_minutes": 28,
+             "matching_dishes": [],
+             "top_compatible_dishes": [
+               {
+                 "id": "D2118",
+                 "name": "Masala Dosa (Large)",
+                 "price": 272,
+                 "veg_type": "veg",
+                 "jain_friendly": false,
+                 "allergens": [],
+                 "prep_minutes": 12,
+                 "eta_minutes": 30,
+                 "profile_compatible": true
+               },
+               {
+                 "id": "D2114",
+                 "name": "Mysore Masala Dosa (Regular)",
+                 "price": 272,
+                 "veg_type": "veg",
+                 "jain_friendly": false,
+                 "allergens": [],
+                 "prep_minutes": 12,
+                 "eta_minutes": 30,
+                 "profile_compatible": true
+               },
+               {
+                 "id": "D2107",
+                 "name": "Rava Upma",
+                 "price": 272,
+                 "veg_type": "veg",
+                 "jain_friendly": true,
+                 "all
+       ... (truncated, 1816 chars total)
+  2. add_to_cart
+     Arguments: {"quantity": 1, "dish_id": "D2114"}
+     Result:
+       {
+         "cart_id": "98c03672-a5c1-48e3-b469-0a6704aecdc5",
+         "restaurant_id": "R085",
+         "subtotal": 272,
+         "items": [
+           {
+             "dish_id": "D2114",
+             "dish_name": "Mysore Masala Dosa (Regular)",
+             "restaurant_id": "R085",
+             "quantity": 1,
+             "unit_price": 272,
+             "subtotal": 272
+           }
+         ]
+       }
+  3. preview_order
+     Arguments: {}
+     Result:
+       {
+         "confirmation_id": "[redacted]",
+         "restaurant": {
+           "id": "R085",
+           "name": "Sweet Corner 85"
+         },
+         "delivery_address": "Evaluation address",
+         "items": [
+           {
+             "dish_id": "D2114",
+             "dish_name": "Mysore Masala Dosa (Regular)",
+             "quantity": 1,
+             "unit_price": 272,
+             "subtotal": 272
+           }
+         ],
+         "item_subtotal": 272,
+         "delivery_fee": 0,
+         "final_total": 272,
+         "eta_minutes": 30,
+         "requires_high_value_confirmation": false,
+         "high_value_warning": null
+       }
+
+Assistant Response:
+I have found a great spicy option for you from **Sweet Corner 85**:
+
+- **Item**: Mysore Masala Dosa (Regular)
+- **Price**: ₹272
+- **Delivery Time**: 30 minutes
+- **Total**: ₹272 (under your ₹300 budget, vegetarian, and peanut-free)
+
+Would you like to approve this order?

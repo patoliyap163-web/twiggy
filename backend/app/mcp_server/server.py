@@ -1,4 +1,5 @@
 import math
+import re
 import time
 from contextlib import asynccontextmanager
 from typing import Annotated, Literal
@@ -165,6 +166,66 @@ def _order_output(db, order) -> OrderOutput:
     return OrderOutput.model_validate(sanitize_tool_payload(payload))
 
 
+def _top_compatible_dishes(
+    db,
+    restaurant: Restaurant,
+    user: User,
+    search: str | None,
+    *,
+    max_eta: int | None = None,
+    max_price: int | None = None,
+    min_spice_level: int | None = None,
+    vegetarian: bool = False,
+) -> list[Dish]:
+    search_terms = {
+        token
+        for token in re.findall(r"[a-z0-9]+", (search or "").casefold())
+        if len(token) > 2
+        and token not in {"and", "for", "the", "with", "please", "order"}
+    }
+    available_dishes = db.scalars(
+        select(Dish).where(
+            Dish.restaurant_id == restaurant.id,
+            Dish.is_available.is_(True),
+        )
+    )
+    compatible_dishes = [
+        dish
+        for dish in available_dishes
+        if not dish_profile_conflicts(dish, user)
+        and (
+            not vegetarian
+            or dish.veg_type.casefold() in {"veg", "jain", "eggetarian"}
+        )
+        and (min_spice_level is None or dish.spice_level >= min_spice_level)
+        and (max_price is None or dish.price <= max_price)
+        and (
+            max_eta is None
+            or (
+                (eta := dish_eta_minutes(dish, restaurant, user)) is not None
+                and eta <= max_eta
+            )
+        )
+    ]
+
+    def ranking(dish: Dish) -> tuple[int, int, float, str, str]:
+        dish_terms = set(re.findall(r"[a-z0-9]+", dish.name.casefold()))
+        matching_terms = len(search_terms & dish_terms)
+        preferred_diet_match = (
+            user.diet.casefold() == "nonveg"
+            and dish.veg_type.casefold() == "nonveg"
+        )
+        return (
+            -matching_terms,
+            -int(preferred_diet_match),
+            -dish.rating,
+            dish.name.casefold(),
+            dish.id,
+        )
+
+    return sorted(compatible_dishes, key=ranking)[:4]
+
+
 @mcp.tool(
     name="search_restaurants",
     description="Search and filter seeded restaurants by city, cuisine, restaurant name, or available dish name, as well as vegetarian availability, rating, and price band. City defaults to the authenticated user's saved city.",
@@ -183,25 +244,39 @@ def search_restaurants(
 ) -> RestaurantSearchOutput:
     with SessionLocal() as db:
         user = _authenticated_user(db)
+        spicy_search = bool(search and search.strip().casefold() in {"spicy", "hot"})
+        min_spice_level = 3 if spicy_search else None
         query = select(Restaurant)
         requested_city = city.strip() if city else user.city
         query = query.where(Restaurant.city.ilike(requested_city))
         if cuisine:
             query = query.where(Restaurant.cuisine.ilike(f"%{cuisine.strip()}%"))
         if search:
-            search_pattern = f"%{search.strip()}%"
-            dish_match = select(Dish.id).where(
-                Dish.restaurant_id == Restaurant.id,
-                Dish.is_available.is_(True),
-                Dish.name.ilike(search_pattern),
-            )
-            query = query.where(
-                or_(
-                    Restaurant.name.ilike(search_pattern),
-                    Restaurant.cuisine.ilike(search_pattern),
-                    dish_match.exists(),
+            if spicy_search:
+                spicy_dish_match = select(Dish.id).where(
+                    Dish.restaurant_id == Restaurant.id,
+                    Dish.is_available.is_(True),
+                    Dish.spice_level >= min_spice_level,
                 )
-            )
+                if max_price is not None:
+                    spicy_dish_match = spicy_dish_match.where(
+                        Dish.price <= max_price
+                    )
+                query = query.where(spicy_dish_match.exists())
+            else:
+                search_pattern = f"%{search.strip()}%"
+                dish_match = select(Dish.id).where(
+                    Dish.restaurant_id == Restaurant.id,
+                    Dish.is_available.is_(True),
+                    Dish.name.ilike(search_pattern),
+                )
+                query = query.where(
+                    or_(
+                        Restaurant.name.ilike(search_pattern),
+                        Restaurant.cuisine.ilike(search_pattern),
+                        dish_match.exists(),
+                    )
+                )
         if min_rating is not None:
             query = query.where(Restaurant.rating >= min_rating)
         if vegetarian:
@@ -217,7 +292,9 @@ def search_restaurants(
             query = query.where(Restaurant.price_band <= max_price)
 
         restaurants = list(db.scalars(query.order_by(Restaurant.name, Restaurant.id)))
-        matching_pattern = f"%{search.strip()}%" if search else None
+        matching_pattern = (
+            f"%{search.strip()}%" if search and not spicy_search else None
+        )
         items = []
         for restaurant in restaurants:
             eta = restaurant_eta_minutes(db, restaurant, user)
@@ -225,18 +302,49 @@ def search_restaurants(
                 continue
             accepting = restaurant_accepting_orders(restaurant)
             matching_dishes = []
-            if matching_pattern is not None:
-                dishes = db.scalars(
-                    select(Dish)
-                    .where(
-                        Dish.restaurant_id == restaurant.id,
-                        Dish.is_available.is_(True),
-                        Dish.name.ilike(matching_pattern),
-                    )
-                    .order_by(Dish.name, Dish.id)
-                    .limit(5)
+            if matching_pattern is not None or spicy_search:
+                dish_query = select(Dish).where(
+                    Dish.restaurant_id == restaurant.id,
+                    Dish.is_available.is_(True),
                 )
-                matching_dishes = [
+                if spicy_search:
+                    dish_query = dish_query.where(
+                        Dish.spice_level >= min_spice_level
+                    )
+                else:
+                    dish_query = dish_query.where(
+                        Dish.name.ilike(matching_pattern)
+                    )
+                if max_price is not None:
+                    dish_query = dish_query.where(Dish.price <= max_price)
+                for dish in db.scalars(
+                    dish_query.order_by(Dish.name, Dish.id)
+                ):
+                    dish_eta = dish_eta_minutes(dish, restaurant, user)
+                    if max_eta is not None and (
+                        dish_eta is None or dish_eta > max_eta
+                    ):
+                        continue
+                    matching_dishes.append(
+                        {
+                            "id": dish.id,
+                            "name": dish.name,
+                            "price": dish.price,
+                            "veg_type": dish.veg_type,
+                            "jain_friendly": dish.jain_friendly,
+                            "allergens": dish.allergens,
+                            "prep_minutes": dish.prep_minutes,
+                            "eta_minutes": dish_eta,
+                            "profile_compatible": not dish_profile_conflicts(
+                                dish, user
+                            ),
+                        }
+                    )
+                    if len(matching_dishes) >= 5:
+                        break
+            top_compatible_dishes = []
+            if restaurant.is_open and accepting:
+                top_compatible_dishes = [
                     {
                         "id": dish.id,
                         "name": dish.name,
@@ -246,38 +354,29 @@ def search_restaurants(
                         "allergens": dish.allergens,
                         "prep_minutes": dish.prep_minutes,
                         "eta_minutes": dish_eta_minutes(dish, restaurant, user),
-                        "profile_compatible": not dish_profile_conflicts(dish, user),
+                        "profile_compatible": True,
                     }
-                    for dish in dishes
+                    for dish in _top_compatible_dishes(
+                        db,
+                        restaurant,
+                        user,
+                        search,
+                        max_eta=max_eta,
+                        max_price=max_price,
+                        min_spice_level=min_spice_level,
+                        vegetarian=vegetarian is True,
+                    )
                 ]
-            top_compatible_dishes = []
-            if restaurant.is_open and accepting:
-                available_dishes = db.scalars(
-                    select(Dish)
-                    .where(
-                        Dish.restaurant_id == restaurant.id,
-                        Dish.is_available.is_(True),
-                    )
-                    .order_by(Dish.rating.desc(), Dish.name, Dish.id)
+            if (
+                (
+                    max_eta is not None
+                    or max_price is not None
+                    or vegetarian
+                    or spicy_search
                 )
-                for dish in available_dishes:
-                    if dish_profile_conflicts(dish, user):
-                        continue
-                    top_compatible_dishes.append(
-                        {
-                            "id": dish.id,
-                            "name": dish.name,
-                            "price": dish.price,
-                            "veg_type": dish.veg_type,
-                            "jain_friendly": dish.jain_friendly,
-                            "allergens": dish.allergens,
-                            "prep_minutes": dish.prep_minutes,
-                            "eta_minutes": dish_eta_minutes(dish, restaurant, user),
-                            "profile_compatible": True,
-                        }
-                    )
-                    if len(top_compatible_dishes) >= 4:
-                        break
+                and not top_compatible_dishes
+            ):
+                continue
             items.append(
                 {
                     "id": restaurant.id,
@@ -297,6 +396,7 @@ def search_restaurants(
             )
         total = len(items)
         available_cuisines_in_city: list[str] = []
+        fallback_restaurants = []
         if total == 0:
             available_cuisines_in_city = sorted(
                 {
@@ -309,6 +409,69 @@ def search_restaurants(
                     if cuisine_name
                 }
             )
+            fallback_candidates = db.scalars(
+                select(Restaurant)
+                .where(
+                    Restaurant.city.ilike(requested_city),
+                    Restaurant.is_open.is_(True),
+                )
+                .order_by(Restaurant.rating.desc(), Restaurant.name, Restaurant.id)
+            )
+            for restaurant in fallback_candidates:
+                if not restaurant_accepting_orders(restaurant):
+                    continue
+                fallback_dishes = _top_compatible_dishes(
+                    db,
+                    restaurant,
+                    user,
+                    search,
+                    max_eta=max_eta,
+                    max_price=max_price,
+                    min_spice_level=min_spice_level,
+                    vegetarian=vegetarian is True,
+                )
+                if not fallback_dishes:
+                    continue
+                compatible_dishes = [
+                    {
+                        "dish_id": dish.id,
+                        "name": dish.name,
+                        "price": dish.price,
+                        "veg_type": dish.veg_type,
+                        "jain_friendly": dish.jain_friendly,
+                        "allergens": dish.allergens,
+                        "eta_minutes": dish_eta_minutes(
+                            dish, restaurant, user
+                        ),
+                        "profile_compatible": True,
+                    }
+                    for dish in fallback_dishes
+                ]
+                fallback_etas = [
+                    eta
+                    for dish in fallback_dishes
+                    if (eta := dish_eta_minutes(dish, restaurant, user)) is not None
+                ]
+                fallback_eta = min(fallback_etas) if fallback_etas else None
+                fallback_restaurants.append(
+                    {
+                        "id": restaurant.id,
+                        "name": restaurant.name,
+                        "description": restaurant.description,
+                        "city": restaurant.city,
+                        "cuisine": restaurant.cuisine,
+                        "rating": restaurant.rating,
+                        "price_band": restaurant.price_band,
+                        "is_open": restaurant.is_open,
+                        "accepting_orders": True,
+                        "open_hours": restaurant.open_hours,
+                        "eta_minutes": fallback_eta,
+                        "matching_dishes": [],
+                        "top_compatible_dishes": compatible_dishes,
+                    }
+                )
+                if len(fallback_restaurants) >= 3:
+                    break
         return RestaurantSearchOutput.model_validate(sanitize_tool_payload({
             "items": items[(page - 1) * page_size : page * page_size],
             "page": page,
@@ -316,6 +479,7 @@ def search_restaurants(
             "total": total,
             "pages": math.ceil(total / page_size) if total else 0,
             "available_cuisines_in_city": available_cuisines_in_city,
+            "fallback_restaurants": fallback_restaurants,
         }))
 
 

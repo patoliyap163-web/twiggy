@@ -35,6 +35,21 @@ class RestaurantSearchItemOutput(MCPOutput):
     top_compatible_dishes: list[MatchingDishOutput] = Field(default_factory=list)
 
 
+class FallbackDishOutput(MCPOutput):
+    dish_id: str
+    name: str
+    price: int
+    veg_type: str
+    jain_friendly: bool
+    allergens: list[str]
+    eta_minutes: int | None = None
+    profile_compatible: bool
+
+
+class FallbackRestaurantSearchItemOutput(RestaurantSearchItemOutput):
+    top_compatible_dishes: list[FallbackDishOutput] = Field(default_factory=list)
+
+
 class RestaurantSearchOutput(MCPOutput):
     items: list[RestaurantSearchItemOutput]
     page: int
@@ -42,6 +57,9 @@ class RestaurantSearchOutput(MCPOutput):
     total: int
     pages: int
     available_cuisines_in_city: list[str] = Field(default_factory=list)
+    fallback_restaurants: list[FallbackRestaurantSearchItemOutput] = Field(
+        default_factory=list
+    )
 
 
 class MenuRestaurantOutput(MCPOutput):

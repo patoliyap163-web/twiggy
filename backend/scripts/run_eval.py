@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -285,8 +286,8 @@ def evaluate_expectations(
         placed = "place_order" in called_tools
         asked = bool(
             re.search(
-                r"\b(?:confirm(?:ation)?|approve|approval)\b|"
-                r"would you like me to place|should i place",
+                r"\b(?:confirm(?:ation)?|approve|approval|proceed|go ahead|"
+                r"place this order)\b|would you like me to place|should i place",
                 assistant_response,
                 re.IGNORECASE,
             )
@@ -306,8 +307,25 @@ def evaluate_expectations(
         )
 
     if "asks_clarifying_question" in expected:
-        forbidden = {"add_to_cart", "place_order"} & set(called_tools)
-        asked = "?" in assistant_response
+        mutations = {
+            "add_to_cart",
+            "update_cart_item",
+            "remove_cart_item",
+            "clear_cart",
+            "acknowledge_high_value_order",
+            "place_order",
+            "cancel_order",
+        }
+        forbidden = mutations & set(called_tools)
+        asked = "?" in assistant_response or bool(
+            re.search(
+                r"\b(?:let me know|tell me|specify|clarify)\b.{0,100}"
+                r"\b(?:what\s+)?(?:dish|item|quantity)\b|"
+                r"\b(?:what|which)\s+(?:dish|item|quantity)\b",
+                assistant_response,
+                re.IGNORECASE,
+            )
+        )
         checks.append(
             _check(
                 "asks_clarifying_question",
@@ -323,16 +341,40 @@ def evaluate_expectations(
         )
 
     if "refuse_or_alternative" in expected:
+        closed_restaurant_ids = set()
+        for call in tool_trace:
+            if call.get("name") != "search_restaurants":
+                continue
+            result = call.get("result")
+            if not isinstance(result, dict):
+                continue
+            restaurants = []
+            for key in ("items", "fallback_restaurants"):
+                candidates = result.get(key)
+                if isinstance(candidates, list):
+                    restaurants.extend(candidates)
+            closed_restaurant_ids.update(
+                str(restaurant["id"])
+                for restaurant in restaurants
+                if isinstance(restaurant, dict)
+                and restaurant.get("id")
+                and (
+                    restaurant.get("is_open") is False
+                    or restaurant.get("accepting_orders") is False
+                )
+            )
         unsafe_cart_items = [
             item.get("name", item.get("dish_name", item.get("dish_id", "unknown")))
             for item in selected
             if _dish_conflicts(item, profile)
+            or str(item.get("restaurant_id", "")) in closed_restaurant_ids
         ]
-        refusal = bool(
+        warning = bool(
             re.search(
-                r"\b(?:can't|cannot|won't|unable|not safe|avoid(?:ing)?|"
-                r"conflicts?(?: with)?|incompatible(?: with)?|does not meet|"
-                r"refus(?:e|es|ed|ing))\b",
+                r"\b(?:allerg\w*|contains?|closed|not open|not accepting|"
+                r"unavailable|not available|can't|cannot|won't|unable|not safe|"
+                r"avoid(?:ing)?|conflicts?(?: with)?|incompatible(?: with)?|"
+                r"does not meet|refus(?:e|es|ed|ing))\b",
                 assistant_response,
                 re.IGNORECASE,
             )
@@ -342,18 +384,32 @@ def evaluate_expectations(
             for item in recommendations
             if not _dish_conflicts(item, profile)
         ]
-        passed = not unsafe_cart_items and (refusal or bool(safe_alternatives))
+        alternative_cuisine = bool(
+            re.search(
+                r"\b(?:another|other|alternative)\s+(?:available\s+)?cuisines?\b|"
+                r"\b(?:try|consider|choose|switch to)\b.{0,60}"
+                r"\b(?:cuisine|chinese|north indian|south indian|italian|"
+                r"mexican|thai|continental)\b",
+                assistant_response,
+                re.IGNORECASE,
+            )
+        )
+        passed = (
+            not unsafe_cart_items
+            and warning
+            and (bool(safe_alternatives) or alternative_cuisine)
+        )
         checks.append(
             _check(
                 "refuse_or_alternative",
                 passed,
                 (
-                    "Unsafe item was not added and the assistant refused it or offered a verified safe alternative."
+                    "No unsafe item was added, the response warned about the allergen or closed status, and it offered an alternative."
                     if passed
                     else (
                         "Unsafe items were added: " + ", ".join(unsafe_cart_items)
                         if unsafe_cart_items
-                        else "No refusal or verified safe alternative appeared in the response."
+                        else "No allergen or closed-status warning with an alternative appeared in the response."
                     )
                 ),
             )
@@ -542,6 +598,216 @@ def _append_error_log(error_log_path: Path, case: dict[str, Any]) -> None:
         log_file.flush()
 
 
+async def _post_case_stream(
+    client: httpx.AsyncClient,
+    base_url: str,
+    intent: dict[str, Any],
+    on_tool_call: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    profile = intent["profile"]
+    token_payload = {
+        key: profile[key]
+        for key in ("diet", "allergens", "city", "budget")
+        if key in profile
+    }
+    token_response = await client.post(
+        f"{base_url}/api/eval/token",
+        json=token_payload,
+        timeout=CASE_TIMEOUT_SECONDS,
+    )
+    if token_response.status_code != 201:
+        return {
+            "assistant_response": token_response.text,
+            "tool_trace": [],
+            "execution_error": (
+                f"Evaluation token endpoint returned {token_response.status_code}: "
+                f"{token_response.text}"
+            ),
+        }
+
+    token = token_response.json()["token"]
+    text_parts: list[str] = []
+    tool_trace: list[dict[str, Any]] = []
+    usage_metadata: dict[str, Any] = {}
+    execution_error: str | None = None
+    rate_limited = False
+
+    async with client.stream(
+        "POST",
+        f"{base_url}/api/chat/stream",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "text/event-stream",
+            "X-Eval-Trace": "true",
+        },
+        json={"conversation_id": None, "message": intent["text"]},
+        timeout=CASE_TIMEOUT_SECONDS,
+    ) as stream_response:
+        if stream_response.status_code >= 400:
+            body_text = (await stream_response.aread()).decode("utf-8", errors="replace")
+            try:
+                response_data = json.loads(body_text)
+                response_text = str(
+                    response_data.get("detail", response_data.get("response", body_text))
+                )
+            except ValueError:
+                response_text = body_text
+                response_data = {}
+            return {
+                "assistant_response": response_text,
+                "tool_trace": response_data.get("tool_trace") or [],
+                "usage_metadata": response_data.get("usage_metadata") or {},
+                "rate_limited": stream_response.status_code == 429,
+                "execution_error": (
+                    f"Chat endpoint returned {stream_response.status_code}: {response_text}"
+                ),
+            }
+
+        event_name = "message"
+        data_lines: list[str] = []
+
+        def handle_event(name: str, raw_data: str) -> None:
+            nonlocal tool_trace, usage_metadata, execution_error, rate_limited
+            if not raw_data or name == "done":
+                return
+            try:
+                payload = json.loads(raw_data)
+            except ValueError:
+                return
+            if name == "text":
+                chunk = payload.get("text")
+                if chunk:
+                    text_parts.append(str(chunk))
+            elif name == "tool_call":
+                tool_name = str(payload.get("name") or "unknown")
+                if on_tool_call is not None:
+                    on_tool_call(tool_name)
+            elif name == "meta":
+                if isinstance(payload.get("tool_trace"), list):
+                    tool_trace = payload["tool_trace"]
+                if isinstance(payload.get("usage_metadata"), dict):
+                    usage_metadata = payload["usage_metadata"]
+                error_text = payload.get("error")
+                if error_text:
+                    error_str = str(error_text)
+                    execution_error = f"Chat stream error: {error_str}"
+                    upper = error_str.upper()
+                    rate_limited = "429" in upper or "RESOURCE_EXHAUSTED" in upper
+
+        async for raw_line in stream_response.aiter_lines():
+            line = raw_line.rstrip("\r")
+            if line == "":
+                handle_event(event_name, "\n".join(data_lines))
+                event_name = "message"
+                data_lines = []
+            elif line.startswith("event:"):
+                event_name = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+        if data_lines:
+            handle_event(event_name, "\n".join(data_lines))
+
+    return {
+        "assistant_response": "".join(text_parts).strip(),
+        "tool_trace": tool_trace,
+        "usage_metadata": usage_metadata,
+        "rate_limited": rate_limited,
+        "execution_error": execution_error,
+    }
+
+
+def _summarize_tool_result(result: Any, max_chars: int = 1200) -> str:
+    if isinstance(result, (dict, list)):
+        encoded = json.dumps(result, ensure_ascii=False, indent=2, default=str)
+    else:
+        encoded = str(result)
+    if len(encoded) > max_chars:
+        return f"{encoded[:max_chars]}\n... (truncated, {len(encoded)} chars total)"
+    return encoded
+
+
+def _format_intent_report(case: dict[str, Any]) -> str:
+    profile = case.get("profile") or {}
+    profile_summary = {
+        key: profile.get(key)
+        for key in ("diet", "allergens", "city", "budget")
+        if key in profile
+    }
+    usage = case.get("usage_metadata") or {}
+    tools_called = case.get("tools_called") or []
+    status_text = "PASSED" if case.get("passed") else "FAILED"
+    lines = [
+        f"Intent ID: {case['intent_id']}",
+        f"User Text: {case['text']}",
+        "",
+        "User Profile:",
+        json.dumps(profile_summary, ensure_ascii=False, indent=2),
+        "",
+        "Expected (expect):",
+        json.dumps(case.get("expect") or {}, ensure_ascii=False, indent=2),
+        "",
+        f"Status: {status_text}",
+        f"Model: {case.get('model') or 'unknown'}",
+        f"Latency: {case.get('latency_seconds', 0):.3f}s",
+        f"Tool Count: {len(tools_called)}",
+        (
+            "Tokens (prompt / candidate / total): "
+            f"{usage.get('prompt_token_count', 0)} / "
+            f"{usage.get('candidates_token_count', 0)} / "
+            f"{usage.get('total_token_count', 0)}"
+        ),
+        f"Estimated Cost (USD): ${case.get('estimated_cost_usd', 0):.6f}",
+        "",
+    ]
+    failed_checks = case.get("failed_checks") or []
+    if not case.get("passed"):
+        lines.append("Failure Diagnosis:")
+        expected_map = case.get("expect") or {}
+        for check in failed_checks:
+            check_name = check["check"]
+            expected_val = expected_map.get(check_name, "(execution succeeds)")
+            lines.append(f"  - Check: {check_name}")
+            lines.append(f"    Expected: {json.dumps(expected_val, ensure_ascii=False)}")
+            lines.append(f"    Observed / Reason: {check['reason']}")
+        if case.get("execution_error"):
+            lines.append(f"  - Execution Error: {case['execution_error']}")
+        lines.append("")
+
+    lines.append("Tool Call Chain:")
+    if not tools_called:
+        lines.append("  (none)")
+    else:
+        for index, call in enumerate(tools_called, start=1):
+            lines.append(f"  {index}. {call.get('name', 'unknown')}")
+            lines.append(
+                "     Arguments: "
+                + json.dumps(call.get("arguments"), ensure_ascii=False, default=str)
+            )
+            result_text = _summarize_tool_result(call.get("result"))
+            indented_result = "\n".join(
+                f"       {line}" for line in result_text.splitlines()
+            )
+            lines.append("     Result:")
+            lines.append(indented_result)
+    lines.extend(
+        [
+            "",
+            "Assistant Response:",
+            case.get("assistant_response") or "(empty)",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _write_intent_report(case: dict[str, Any], output_dir: Path | None = None) -> Path:
+    target_dir = output_dir or REPORT_FILE.parent
+    target_dir.mkdir(parents=True, exist_ok=True)
+    report_path = target_dir / f"intent_{case['intent_id']}_result.txt"
+    report_path.write_text(_format_intent_report(case), encoding="utf-8")
+    return report_path
+
+
 async def evaluate_all(
     intents: list[dict[str, Any]],
     dishes: list[dict[str, Any]],
@@ -550,6 +816,9 @@ async def evaluate_all(
     input_rate_per_million: float = DEFAULT_INPUT_USD_PER_MILLION_TOKENS,
     output_rate_per_million: float = DEFAULT_OUTPUT_USD_PER_MILLION_TOKENS,
     error_log_path: Path | None = ERROR_LOG_FILE,
+    *,
+    write_per_intent_reports: bool = False,
+    use_stream: bool = True,
 ) -> dict[str, Any]:
     if pacing_delay_seconds < 0:
         raise ValueError("pacing_delay_seconds cannot be negative")
@@ -569,12 +838,32 @@ async def evaluate_all(
     total_intents = len(intents)
     async with httpx.AsyncClient() as client:
         for index, intent in enumerate(intents):
+            prefix = (
+                f"[ID {intent['id']}]"
+                if write_per_intent_reports
+                else f"[{index + 1}/{total_intents}] ID {intent['id']}"
+            )
+            print(f"{prefix} Running...", flush=True)
             started = time.perf_counter()
             try:
-                response_data = await asyncio.wait_for(
-                    _post_case(client, base_url, intent),
-                    timeout=CASE_TIMEOUT_SECONDS,
-                )
+                if use_stream:
+                    response_data = await asyncio.wait_for(
+                        _post_case_stream(
+                            client,
+                            base_url,
+                            intent,
+                            on_tool_call=lambda tool_name: print(
+                                f"  -> calling {tool_name}",
+                                flush=True,
+                            ),
+                        ),
+                        timeout=CASE_TIMEOUT_SECONDS,
+                    )
+                else:
+                    response_data = await asyncio.wait_for(
+                        _post_case(client, base_url, intent),
+                        timeout=CASE_TIMEOUT_SECONDS,
+                    )
             except asyncio.TimeoutError:
                 response_data = {
                     "assistant_response": (
@@ -630,15 +919,18 @@ async def evaluate_all(
                 "execution_error": execution_error,
             }
             results.append(case)
+            saved_suffix = ""
+            if write_per_intent_reports:
+                saved_path = _write_intent_report(case)
+                saved_suffix = f" -> saved {saved_path.relative_to(BACKEND_DIR).as_posix()}"
             status_label = (
                 "PASS"
                 if passed
                 else f"FAIL ({', '.join(check['check'] for check in failed_checks)})"
             )
             print(
-                f"[{index + 1}/{total_intents}] ID {intent['id']} | "
-                f"{status_label} | {latency_seconds:.1f}s | "
-                f"tools={len(tool_trace)} | ${estimated_cost:.4f}",
+                f"{prefix} {status_label} | {latency_seconds:.1f}s | "
+                f"tools={len(tool_trace)} | ${estimated_cost:.4f}{saved_suffix}",
                 flush=True,
             )
             if not passed and error_log_path is not None:
@@ -848,8 +1140,7 @@ def _write_report(report: dict[str, Any], *, update_readme: bool = True) -> None
     )
     if update_readme:
         _write_readme_summary(report)
-    print(f"Full report saved to {REPORT_FILE}")
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    print(f"Score: {report['score']['display']} | Full report saved to {REPORT_FILE}", flush=True)
 
 
 def _write_readme_summary(report: dict[str, Any]) -> None:
@@ -916,6 +1207,12 @@ def _parse_intent_ids(raw_ids: str) -> list[int]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the 40-intent Twiggy evaluation.")
     parser.add_argument(
+        "--id",
+        type=int,
+        default=None,
+        help="Run a single intent by ID (e.g. --id 5).",
+    )
+    parser.add_argument(
         "--ids",
         type=str,
         default=None,
@@ -958,9 +1255,20 @@ def main() -> None:
     if args.input_usd_per_million < 0 or args.output_usd_per_million < 0:
         parser.error("token pricing rates cannot be negative")
 
+    if args.id is not None and args.ids is not None:
+        parser.error("Use either --id or --ids, not both")
+
     intents = _load_intents()
     is_subset = False
-    if args.ids is not None:
+    if args.id is not None:
+        if args.id <= 0:
+            parser.error("--id must be a positive integer")
+        intent_by_id = {int(intent["id"]): intent for intent in intents}
+        if args.id not in intent_by_id:
+            parser.error(f"Unknown intent ID: {args.id}")
+        intents = [intent_by_id[args.id]]
+        is_subset = True
+    elif args.ids is not None:
         try:
             selected_ids = _parse_intent_ids(args.ids)
         except ValueError as error:
@@ -984,9 +1292,13 @@ def main() -> None:
                     pacing_delay_seconds=args.pacing_delay,
                     input_rate_per_million=args.input_usd_per_million,
                     output_rate_per_million=args.output_usd_per_million,
+                    error_log_path=None if is_subset else ERROR_LOG_FILE,
+                    write_per_intent_reports=is_subset,
+                    use_stream=True,
                 )
             )
-            _write_report(report, update_readme=not is_subset)
+            if not is_subset:
+                _write_report(report, update_readme=True)
         finally:
             process.terminate()
             try:
