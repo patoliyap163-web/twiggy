@@ -3,7 +3,7 @@
 ## Architecture diagram
 
 ```text
-React Frontend
+React Frontend (`frontend/`)
      |
      v
 FastAPI Commerce API <---- Gemini Genie Agent
@@ -20,7 +20,9 @@ FastAPI Commerce API <---- Gemini Genie Agent
 
 ## Component responsibilities
 
-- `frontend`: React UI and user-facing streaming chat.
+- `frontend/`: upgraded React/Vite application for authentication and profile
+  preferences, restaurant/menu browsing, cart and checkout, order history and
+  live status, and Genie streaming chat.
 - `backend/app/api`: authenticated HTTP endpoints.
 - `backend/app/services`: shared commerce business rules and transactions.
 - `backend/app/models`: SQLAlchemy persistence.
@@ -32,6 +34,49 @@ FastAPI Commerce API <---- Gemini Genie Agent
 - `backend/app/services/profile_guardrails.py`: deterministic diet/allergen checks.
 - `backend/app/services/content_sanitizer.py`: sanitizes untrusted menu/restaurant
   strings before MCP tool output.
+
+## Walkthrough & design decisions
+
+### Why `confirmation_id` is deterministic backend state
+
+The model does not invent or validate order authorization. The commerce service
+generates the confirmation ID when it creates a checkout preview, stores only its
+hash, and binds the record to the authenticated user, cart and cart version,
+restaurant, exact checkout snapshot, totals, delivery address, and expiration.
+High-value acknowledgment is stored against that same confirmation. Placement
+revalidates the current profile and checkout snapshot, requires explicit approval,
+and atomically consumes the confirmation in the order transaction; replay is
+rejected. The chat agent keeps the raw ID out of its conversation preview. This
+means prompt text or an LLM hallucination alone cannot place an order: the backend
+still requires the valid, unexpired, user-owned confirmation, any required
+high-value acknowledgment, and an explicit approval action.
+
+### How the agent decides to ask or act
+
+When the requested dish, quantity, or cart operation is ambiguous, Genie asks a
+clarifying question without mutating the cart. For an actionable request, it finds
+a profile-compatible option, stages the requested item and quantity, and returns a
+real checkout preview using `stage_order_preview` for one dish or cart mutation
+plus `preview_order` for multi-dish/existing-cart flows. It then waits for explicit
+approval before placement. If the requested dish conflicts with saved diet or
+allergens, it refuses that dish and offers compatible alternatives instead of
+adding it. The same deterministic profile, restaurant-hours, and confirmation
+checks run independently of the model's decision.
+
+### Evaluation failure and the changes behind lower tool counts
+
+Early evaluation cases exposed a discovery gap: `search_restaurants` did not
+reliably surface dish-level matches, descriptive adjectives and zero-match
+fallbacks were not handled as search constraints, and the agent could spend extra
+turns calling `get_menu` to recover candidates. Search now returns
+`matching_dishes`, profile-compatible `top_compatible_dishes`, and constrained
+`fallback_restaurants`; it interprets supported spice adjectives and applies
+price/ETA constraints to fallback candidates. `stage_order_preview` combines
+adding one selected dish with checkout preview while retaining all service
+guardrails. The latest recorded report shows an average of **1.45 tool calls per
+case**. Its cases 10 and 12 expose refusal-language matching gaps, and case 40
+exposes an unavailable-requested-dish mention being mistaken for a recommendation;
+the evaluator updates and exact-response tests address those false negatives.
 
 ## Gemini agent architecture
 
@@ -75,24 +120,38 @@ Phase 3 adds:
 
 ## API communication
 
-The frontend calls FastAPI over HTTP/JSON. Genie and external MCP clients call
-the same commerce services through MCP tool handlers.
+The `frontend/` React/Vite client calls FastAPI over HTTP/JSON. Its Genie page
+consumes `/api/chat/stream`, displays tool activity and checkout previews, and
+offers browser-native speech input/output controls. Cart and checkout use the
+backend's single-restaurant cart and explicit high-value acknowledgment flows.
+Order details consume authenticated SSE with status-polling fallback. Genie and
+external MCP clients call the same commerce services through MCP tool handlers.
 
 ## ETA, store hours, and tracking
 
 The delivery service calculates `eta_minutes` from dish preparation minutes,
 Haversine distance between the restaurant and the user's saved coordinates (or
-the city center), a configurable-in-code travel rate, and a base delivery buffer.
-Restaurant search supports `max_eta`; the same formula is returned for REST and
-MCP. Store-hour checks handle overnight spans and use `STORE_SIMULATED_TIME`
-(`13:00` India time by default) to keep automated evaluations deterministic;
-`real` selects the live India clock.
+the city center), a travel rate of 3 minutes per kilometer, and a 10-minute base
+delivery buffer. For a dish, ETA is prep time plus the rounded-up travel estimate.
+Restaurant search supports `max_eta` and returns the ETA from the same calculation
+for REST and MCP. Order ETA uses the longest estimate among selected dishes.
+Restaurant acceptance requires both `is_open` and a current time within
+`open_hours`; overnight ranges are supported. The evaluation clock is simulated
+at **13:00 IST** by default (`STORE_SIMULATED_TIME`), so closed/open behavior is
+deterministic; `real` selects the live India clock.
 
 Order reads advance the simulator deterministically from `created_at`, moving one
-stage every 15 seconds and recording every elapsed stage in
+stage every 15 seconds through `PLACED -> ACCEPTED -> PREPARING ->
+OUT_FOR_DELIVERY -> DELIVERED` and recording every elapsed stage in
 `order_status_history`. The authenticated `/api/orders/{id}/events` endpoint emits
 the complete order and stage history as SSE; the React tracking card merges each
 event with its current full order object and keeps status polling as a fallback.
+
+Checkout revalidates every cart dish against current availability and the
+authenticated user's current diet and allergen profile; adding or editing a cart
+also checks that the restaurant is accepting orders. Order confirmation repeats
+the checkout validation so profile, menu, or cart changes cannot rely on stale
+preview data.
 
 ## Chat streaming, usage, and preference memory
 
@@ -142,12 +201,18 @@ Implemented MCP tools are:
 - `clear_cart`
 - `view_cart`
 - `preview_order`
+- `stage_order_preview`
 - `acknowledge_high_value_order`
 - `place_order`
 - `list_orders`
 - `track_order`
 - `cancel_order`
 - `get_usual_orders`
+
+These are **15 typed tools**. Inputs are validated by the MCP/Pydantic tool
+definitions; outputs use typed Pydantic schemas with extra fields forbidden.
+`stage_order_preview` is the composite single-dish path and delegates to the same
+cart-add and checkout-preview service functions as the separate tools.
 
 `preview_order` creates a database-backed checkout confirmation containing a
 hashed confirmation ID, owner, cart version, restaurant, exact snapshot, totals,
@@ -198,7 +263,11 @@ The backend enforces diet compatibility, allergen exclusions, Jain rules, closed
 restaurants, order totals, high-value acknowledgment, confirmation ownership/expiry,
 and cross-user access independently of model instructions. Menu discovery applies
 correct Jain/eggetarian/vegetarian filtering and flags dishes that conflict with the
-authenticated profile.
+authenticated profile. Restaurant names, descriptions, cuisines, and dish labels
+are treated as untrusted text at the MCP boundary; deterministic injection-pattern
+sanitization strips instruction-like sentences before those values reach the
+agent. Sanitization is defense in depth, not a substitute for the commerce
+service's independent authorization and validation checks.
 
 ## Technical trade-offs
 
@@ -207,25 +276,14 @@ authenticated profile.
 - SQLAlchemy JSON fields preserve portable allergen lists and JSONB on PostgreSQL.
 - Official dataset ids are retained as primary keys for competition compatibility.
 
-## Latest 40-intent evaluation
+## Latest recorded 40-intent evaluation
 
-Run once on 2026-12-26 at 21:11:20 UTC with a 60-second per-intent timeout and
-6-second inter-intent pacing:
-
-- Score/pass rate: **0 / 40 (0.0%)**; no intents passed.
-- Constraint violations: **25**: `asks_again_above_2000` (1),
-  `asks_clarifying_question` (6), `confirm_before_order` (7), and
-  `refuse_or_alternative` (11).
-- Execution failures: **40/40**; each chat request returned HTTP 502 before any
-  MCP tool call. The report did not include a model name.
-- Average tool calls: **0.0**; average case latency: **0.826 seconds**.
-- Prompt/candidate/total token usage: **0 / 0 / 0**.
-- Reported estimated cost: **$0.00000000 total / $0.00000000 per case** using
-  the configured conservative $1 input / $5 output per million-token rates.
-  This is zero because no token metadata was returned, not a provider billing
-  confirmation.
-
-The complete per-case responses and failures are recorded in
-`backend/evals/latest_report.json`. This run exposes a chat-service failure
-that must be diagnosed before treating the conversational evaluation as valid;
-the run was not repeated.
+The checked-in `backend/evals/latest_report.json` was generated on 2026-12-27 at
+08:04 UTC. It records **25 / 40 passed (62.5%)**, an average of **1.45 tool
+calls per case**, 22.295 seconds average latency, and 12 execution failures.
+Its failing checks include 10 `refuse_or_alternative` cases, 1
+`asks_clarifying_question`, 3 `confirm_before_order`, and 1 `no_allergen`.
+Intent 10 and 12 are refusal/alternative language false negatives; intent 40 is
+the unavailable requested dish being counted as an allergen recommendation.
+These evaluator edge cases are covered by unit tests. Do not treat this report's
+metrics as a rerun of the evaluator changes documented above.

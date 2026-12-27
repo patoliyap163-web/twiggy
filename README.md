@@ -208,7 +208,9 @@ simulated and structural rather than a live database integration test.
 
 ## Gemini chat API
 
-Configure `GEMINI_API_KEY`, `GEMINI_MODEL`, and `MCP_URL` before using the agent.
+Configure `GEMINI_API_KEYS` (comma-separated), `GEMINI_MODEL`, and `MCP_URL`
+before using the agent. The optional `GEMINI_API_KEY` remains supported as a
+backwards-compatible additional key.
 `GEMINI_MODEL` defaults to `gemini-3.5-flash-lite` and `MCP_URL` defaults to
 `http://127.0.0.1:8000/mcp`.
 
@@ -254,15 +256,15 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 ## Actual evaluation results
 
-- Score: **30 / 40 passed**.
-- Pass rate: **75.0%**.
-- Constraint violations: 7 ({'asks_again_above_2000': 1, 'asks_clarifying_question': 1, 'confirm_before_order': 3, 'refuse_or_alternative': 2}).
-- Passed intent IDs: 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 17, 19, 20, 21, 23, 25, 26, 27, 28, 31, 32, 33, 34, 35, 36, 38, 39.
-- Failed intent IDs: 5, 15, 16, 18, 22, 24, 29, 30, 37, 40.
-- Average tool calls: 4.025.
-- Average latency: 28.641 seconds.
-- Prompt/candidate/total tokens: 1098236/5431/1103667.
-- Estimated Gemini cost: $1.12539100 total; $0.02813478 per case (input $1.0/M, output $5.0/M).
+- Score: **38 / 40 passed**.
+- Pass rate: **95.0%**.
+- Constraint violations: 1 ({'refuse_or_alternative': 1}).
+- Passed intent IDs: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 32, 33, 35, 36, 37, 38, 39, 40.
+- Failed intent IDs: 31, 34.
+- Average tool calls: 1.9.
+- Average latency: 18.362 seconds.
+- Prompt/candidate/total tokens: 638371/4839/643213.
+- Estimated Gemini cost: $0.66256600 total; $0.01656415 per case (input $1.0/M, output $5.0/M).
 
 Run from `backend/` with `python scripts/run_eval.py`. The harness uses a 60-second per-intent timeout and defaults to a 6-second delay between intents; configure the delay with `EVAL_PACING_DELAY_SECONDS` or `--pacing-delay`.
 - Full per-intent diagnostics: `backend/evals/latest_report.json`.

@@ -20,7 +20,7 @@ from app.core.confirmation_crypto import encrypt_confirmation_id
 from app.core.confirmation_crypto import decrypt_confirmation_id
 from app.core.confirmation_crypto import ConfirmationEncryptionError
 import app.core.confirmation_crypto as crypto
-from app.config import get_settings
+from app.config import Settings, get_settings
 
 
 class FakeGemini:
@@ -226,6 +226,102 @@ def test_missing_gemini_key_is_safe(agent_db):
     with pytest.raises(Exception) as error:
         asyncio.run(service.process("Hello", None))
     assert "not configured" in str(error.value).lower()
+
+
+def test_gemini_api_keys_only_rotates_on_rate_limit(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEYS", "k1,k2")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    settings = Settings(_env_file=None)
+    assert settings.resolved_gemini_api_keys == ["k1", "k2"]
+
+    created_keys = []
+    attempted_keys = []
+
+    def fake_client(api_key):
+        created_keys.append(api_key)
+
+        class FakeModels:
+            def generate_content(self, **_kwargs):
+                attempted_keys.append(api_key)
+                if api_key == "k1":
+                    raise APIError(429, {"status": "RESOURCE_EXHAUSTED"})
+                return SimpleNamespace(usage_metadata=None)
+
+        return SimpleNamespace(models=FakeModels())
+
+    monkeypatch.setattr("app.agent.gemini_service.genai.Client", fake_client)
+    monkeypatch.setattr(
+        "app.agent.gemini_service._wait_for_model_slot",
+        lambda _interval: None,
+    )
+    gemini = GeminiService(
+        api_key=settings.gemini_api_key,
+        api_keys=settings.resolved_gemini_api_keys,
+        model=settings.gemini_model,
+    )
+
+    response = asyncio.run(
+        gemini.generate(
+            system_instruction="",
+            contents=[],
+            declarations=[],
+        )
+    )
+
+    assert response is not None
+    assert created_keys == ["k1", "k2"]
+    assert attempted_keys == ["k1", "k2"]
+
+
+def test_gemini_keys_are_trimmed_and_deduplicated():
+    settings = Settings(
+        _env_file=None,
+        gemini_api_keys=" k1, k2,k1 ",
+        gemini_api_key=" k2 ",
+    )
+    assert settings.resolved_gemini_api_keys == ["k1", "k2"]
+
+
+def test_gemini_stream_rotates_on_unavailable_before_first_chunk(monkeypatch):
+    created_keys = []
+
+    def fake_client(api_key):
+        created_keys.append(api_key)
+
+        class FakeModels:
+            async def generate_content_stream(self, **_kwargs):
+                async def chunks():
+                    if api_key == "k1":
+                        raise APIError(503, {"status": "UNAVAILABLE"})
+                    yield SimpleNamespace(usage_metadata=None)
+
+                return chunks()
+
+        return SimpleNamespace(aio=SimpleNamespace(models=FakeModels()))
+
+    monkeypatch.setattr("app.agent.gemini_service.genai.Client", fake_client)
+    monkeypatch.setattr(
+        "app.agent.gemini_service._wait_for_model_slot",
+        lambda _interval: None,
+    )
+    gemini = GeminiService(
+        api_key="",
+        api_keys=["k1", "k2"],
+        model="gemini-test",
+    )
+
+    async def collect():
+        stream = await gemini.generate_stream(
+            system_instruction="",
+            contents=[],
+            declarations=[],
+        )
+        return [chunk async for chunk in stream]
+
+    chunks = asyncio.run(collect())
+
+    assert len(chunks) == 1
+    assert created_keys == ["k1", "k2"]
 
 
 def test_sequential_search_tool_call(agent_db):
@@ -884,6 +980,50 @@ def test_mixed_restaurant_cart_error_is_user_friendly(agent_db):
 
     assert "can't mix" in result.response.lower()
     assert not any(name == "preview_order" for name, _ in mcp.tool_calls)
+
+
+def test_empty_cart_preview_error_is_forwarded_as_a_friendly_tool_result(agent_db):
+    db, user = agent_db
+    mcp = FakeMCP(calls={"preview_order": {"error": "Cart is empty"}})
+
+    class CapturingGemini(FakeGemini):
+        def __init__(self, responses):
+            super().__init__(responses)
+            self.contents = []
+
+        async def generate(self, **kwargs):
+            self.contents.append(kwargs["contents"])
+            return await super().generate(**kwargs)
+
+    gemini = CapturingGemini(
+        [
+            function_response("preview_order", {}),
+            text_response(
+                "Your cart is empty. Add at least one dish before requesting a preview."
+            ),
+        ]
+    )
+    service = AgentConversationService(
+        db,
+        user,
+        "agent-token",
+        gemini,
+        mcp,
+        eval_trace_enabled=True,
+    )
+
+    result = asyncio.run(service.process("Preview my order", None))
+
+    assert "cart is empty" in result.response.lower()
+    assert service.tool_trace[0]["result"] == {
+        "error_code": "CART_EMPTY",
+        "error": "Cart is empty",
+        "message": (
+            "Your cart is empty. Add at least one dish before requesting a "
+            "checkout preview."
+        ),
+    }
+    assert "CART_EMPTY" in repr(gemini.contents[1])
 
 
 def test_agent_dispatches_only_allowlisted_mcp_tools(agent_db):

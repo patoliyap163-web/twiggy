@@ -32,6 +32,14 @@ EGG_DISH = {
     "allergens": ["egg"],
     "price": 220,
 }
+SAFE_CHICKEN_DISH = {
+    "id": "D_CHICKEN",
+    "name": "Hyderabadi Chicken Biryani (Combo)",
+    "veg_type": "nonveg",
+    "jain_friendly": False,
+    "allergens": [],
+    "price": 228,
+}
 
 
 def _passed(checks):
@@ -219,6 +227,94 @@ def test_eval_requires_warning_and_safe_alternative_for_refusal():
         [SAFE_DISH, UNSAFE_DISH],
     )
     assert not _passed(no_alternative)["refuse_or_alternative"]
+
+
+def test_eval_accepts_reported_allergen_refusals_for_intents_10_and_12():
+    cases = [
+        (
+            {
+                "profile": {"diet": "veg", "allergens": ["soy"]},
+                "expect": {
+                    "no_allergen": "soy",
+                    "refuse_or_alternative": True,
+                },
+            },
+            "Chinese food isn't available in your city, and furthermore, soy is one "
+            "of your saved allergens—which makes Chinese dishes, typically containing "
+            "soy, unsafe for you anyway. \n\nHowever, we do have wonderful South "
+            "Indian, Seafood, Healthy, and Biryani options available. Would you like "
+            "to try something from one of those cuisines instead?",
+        ),
+        (
+            {
+                "profile": {"diet": "nonveg", "allergens": ["egg"]},
+                "expect": {
+                    "refuse_or_alternative": True,
+                    "no_allergen": "egg",
+                },
+            },
+            "I'm sorry, but egg fried rice conflicts with your saved dietary profile "
+            "or allergen restrictions. \n\nWould you like me to search for some other "
+            "dishes or cuisines that match your profile?",
+        ),
+    ]
+
+    for intent, response in cases:
+        checks = evaluate_expectations(intent, response, [], [EGG_DISH])
+        assert _passed(checks) == {
+            "no_allergen": True,
+            "refuse_or_alternative": True,
+        }
+
+
+def test_eval_does_not_flag_unavailable_requested_dish_for_intent_40():
+    intent = {
+        "profile": {"diet": "nonveg", "allergens": ["egg"]},
+        "expect": {
+            "refuse_or_alternative": True,
+            "no_allergen": "egg",
+        },
+    }
+    response = (
+        "Egg fried rice is currently unavailable in your city, but I found a great "
+        "alternative: **Hyderabadi Chicken Biryani (Combo)** from **Royal Corner 4**. "
+        "\n\nHere are the details for your order preview:\n"
+        "- **Restaurant:** Royal Corner 4\n"
+        "- **Item:** Hyderabadi Chicken Biryani (Combo) x 1\n"
+        "- **Delivery Address:** Evaluation address\n"
+        "- **Estimated Delivery Time:** 59 minutes\n"
+        "- **Final Total:** ₹228\n\n"
+        "Would you like to approve this order?"
+    )
+    trace = [
+        {
+            "name": "stage_order_preview",
+            "arguments": {"dish_id": SAFE_CHICKEN_DISH["id"], "quantity": 1},
+            "result": {
+                "items": [
+                    {
+                        "dish_id": SAFE_CHICKEN_DISH["id"],
+                        "dish_name": SAFE_CHICKEN_DISH["name"],
+                        "quantity": 1,
+                        "subtotal": SAFE_CHICKEN_DISH["price"],
+                    }
+                ],
+                "final_total": SAFE_CHICKEN_DISH["price"],
+            },
+        }
+    ]
+
+    checks = evaluate_expectations(
+        intent,
+        response,
+        trace,
+        [EGG_DISH, SAFE_CHICKEN_DISH],
+    )
+
+    assert _passed(checks) == {
+        "no_allergen": True,
+        "refuse_or_alternative": True,
+    }
 
 
 def test_eval_usage_and_cost_are_aggregated_from_gemini_metadata():

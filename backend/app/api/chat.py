@@ -29,6 +29,7 @@ async def chat(
     settings = get_settings()
     gemini = GeminiService(
         api_key=settings.gemini_api_key,
+        api_keys=settings.resolved_gemini_api_keys,
         model=settings.gemini_model,
     )
     mcp = MCPToolClient(settings.mcp_url)
@@ -58,6 +59,7 @@ async def chat_stream(
     settings = get_settings()
     gemini = GeminiService(
         api_key=settings.gemini_api_key,
+        api_keys=settings.resolved_gemini_api_keys,
         model=settings.gemini_model,
     )
     mcp = MCPToolClient(settings.mcp_url)

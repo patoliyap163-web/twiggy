@@ -288,7 +288,9 @@ def test_invalid_dish_mixed_restaurant_and_ownership(commerce_client: TestClient
 def test_empty_closed_and_failed_checkout_keep_cart(commerce_client: TestClient):
     auth = signup(commerce_client, "order@example.com")
     h = headers(auth["access_token"])
-    assert commerce_client.post("/api/orders/preview", headers=h).status_code == 400
+    empty_preview = commerce_client.post("/api/orders/preview", headers=h)
+    assert empty_preview.status_code == 400
+    assert empty_preview.json()["detail"] == "Cart is empty"
     assert commerce_client.post("/api/orders", headers=h).status_code == 422
     assert commerce_client.post(
         "/api/cart/items",

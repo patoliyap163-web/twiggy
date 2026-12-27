@@ -8,6 +8,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 class Settings(BaseSettings):
     database_url: str = "sqlite:///./twiggy.db"
+    gemini_api_keys: str = ""
     gemini_api_key: str = ""
     mcp_bearer_token: str = ""
     jwt_secret_key: str = ""
@@ -25,6 +26,17 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    @property
+    def resolved_gemini_api_keys(self) -> list[str]:
+        keys = []
+        seen = set()
+        for key in [*self.gemini_api_keys.split(","), self.gemini_api_key]:
+            normalized = key.strip()
+            if normalized and normalized not in seen:
+                keys.append(normalized)
+                seen.add(normalized)
+        return keys
 
 
 @lru_cache

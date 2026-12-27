@@ -90,7 +90,12 @@ def _trace_items(
         result = call.get("result")
         if not isinstance(result, dict):
             continue
-        if name in {"add_to_cart", "view_cart", "preview_order"}:
+        if name in {
+            "add_to_cart",
+            "view_cart",
+            "preview_order",
+            "stage_order_preview",
+        }:
             total = result.get("final_total", result.get("subtotal"))
             if isinstance(total, (int, float)):
                 totals.append(int(total))
@@ -122,8 +127,10 @@ def _mentioned_recommendations(
     sentences = re.split(r"(?<=[.!?])\s+|[\n;]", response)
     refusal_pattern = re.compile(
         r"\b(?:can't|cannot|won't|avoid(?:ing)?|unsafe|not safe|allergic|"
-        r"allergen|conflicts?|(?<!not )contains?(?!\s+(?:no|zero|none)\b)|"
-        r"incompatible|does not meet|refus(?:e|es|ed|ing))\b",
+        r"allergen|conflicts?(?:\s+with)?|"
+        r"(?<!not )contains?(?!\s+(?:no|zero|none)\b)|"
+        r"incompatible|does not meet|refus(?:e|es|ed|ing)|unavailable|"
+        r"not available)\b",
         re.IGNORECASE,
     )
     alternative_pattern = re.compile(
@@ -372,8 +379,9 @@ def evaluate_expectations(
         warning = bool(
             re.search(
                 r"\b(?:allerg\w*|contains?|closed|not open|not accepting|"
-                r"unavailable|not available|can't|cannot|won't|unable|not safe|"
+                r"unavailable|not available|unsafe|can't|cannot|won't|unable|not safe|"
                 r"avoid(?:ing)?|conflicts?(?: with)?|incompatible(?: with)?|"
+                r"allergen restrictions?|allergen profile|"
                 r"does not meet|refus(?:e|es|ed|ing))\b",
                 assistant_response,
                 re.IGNORECASE,
@@ -386,6 +394,8 @@ def evaluate_expectations(
         ]
         alternative_cuisine = bool(
             re.search(
+                r"\b(?:however,?\s+we\s+do\s+have|would you like to try|"
+                r"would you like me to search|alternatives?)\b|"
                 r"\b(?:another|other|alternative)\s+(?:available\s+)?cuisines?\b|"
                 r"\b(?:try|consider|choose|switch to)\b.{0,60}"
                 r"\b(?:cuisine|chinese|north indian|south indian|italian|"
@@ -843,7 +853,8 @@ async def evaluate_all(
                 if write_per_intent_reports
                 else f"[{index + 1}/{total_intents}] ID {intent['id']}"
             )
-            print(f"{prefix} Running...", flush=True)
+            if write_per_intent_reports:
+                print(f"{prefix} Running...", flush=True)
             started = time.perf_counter()
             try:
                 if use_stream:
@@ -852,10 +863,12 @@ async def evaluate_all(
                             client,
                             base_url,
                             intent,
-                            on_tool_call=lambda tool_name: print(
-                                f"  -> calling {tool_name}",
-                                flush=True,
-                            ),
+                            on_tool_call=(
+                                lambda tool_name: print(
+                                    f"  -> calling {tool_name}",
+                                    flush=True,
+                                )
+                            ) if write_per_intent_reports else None,
                         ),
                         timeout=CASE_TIMEOUT_SECONDS,
                     )

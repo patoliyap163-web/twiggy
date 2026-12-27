@@ -81,6 +81,8 @@ Checkout is mandatory and explicit:
 2. Present the actual preview restaurant, items, quantities, address, and final total.
 3. Ask the user to approve the exact preview.
 4. Do not call place_order unless the backend has already established explicit approval.
+5. If a preview tool returns CART_EMPTY, explain that the cart is empty and ask the user
+   to add an item before trying to preview again.
 The deterministic backend will block any place_order call that lacks explicit approval.
 
 Tool-call discipline:
@@ -265,6 +267,15 @@ def _trace_value(value, key: str = ""):
 def _friendly_tool_error(name: str, error: RuntimeError | ValueError) -> dict:
     text = str(error).strip()
     lowered = text.lower()
+    if name in {"preview_order", "stage_order_preview"} and "cart is empty" in lowered:
+        return {
+            "error_code": "CART_EMPTY",
+            "error": "Cart is empty",
+            "message": (
+                "Your cart is empty. Add at least one dish before requesting a "
+                "checkout preview."
+            ),
+        }
     if name == "add_to_cart" and (
         "another restaurant" in lowered
         or "multiple restaurants" in lowered
@@ -613,6 +624,13 @@ class AgentConversationService:
                         )
                     except (RuntimeError, ValueError) as error:
                         tool_result = _friendly_tool_error(name, error)
+                    else:
+                        if isinstance(tool_result, dict) and isinstance(
+                            tool_result.get("error"), str
+                        ):
+                            tool_result = _friendly_tool_error(
+                                name, RuntimeError(tool_result["error"])
+                            )
                     self._record_tool_call(name, args, tool_result)
 
                     if name in {"preview_order", "stage_order_preview"} and (
@@ -978,6 +996,13 @@ class AgentConversationService:
                         )
                     except (RuntimeError, ValueError) as error:
                         tool_result = _friendly_tool_error(name, error)
+                    else:
+                        if isinstance(tool_result, dict) and isinstance(
+                            tool_result.get("error"), str
+                        ):
+                            tool_result = _friendly_tool_error(
+                                name, RuntimeError(tool_result["error"])
+                            )
                     self._record_tool_call(name, args, tool_result)
 
                     if name in {"preview_order", "stage_order_preview"} and (

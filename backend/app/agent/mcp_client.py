@@ -25,6 +25,18 @@ ALLOWED_MCP_TOOLS = {
 }
 
 
+def _tool_error_message(name: str, content: list) -> str:
+    text = "\n".join(
+        item.text
+        for item in content
+        if getattr(item, "text", None)
+    ).strip()
+    prefix = f"Error executing tool {name}:"
+    if text.startswith(prefix):
+        text = text[len(prefix):].strip()
+    return text or "MCP tool call failed"
+
+
 class MCPToolClient:
     def __init__(self, mcp_url: str):
         self.mcp_url = mcp_url
@@ -67,12 +79,10 @@ class MCPToolClient:
                     await session.initialize()
                     result = await session.call_tool(name, arguments)
                     if result.isError:
-                        text = "\n".join(
-                            item.text
-                            for item in result.content
-                            if getattr(item, "text", None)
-                        )
-                        raise RuntimeError(text or "MCP tool call failed")
+                        error_message = _tool_error_message(name, result.content)
+                        if name in {"preview_order", "stage_order_preview"}:
+                            return {"error": error_message}
+                        raise RuntimeError(error_message)
                     if result.structuredContent is not None:
                         return result.structuredContent
                     text = "\n".join(
