@@ -935,3 +935,51 @@ def test_agent_dispatches_only_allowlisted_mcp_tools(agent_db):
         if name not in {"place_order", "acknowledge_high_value_order"}
     ] + []
     assert not any(name == "place_order" for name, _ in mcp.tool_calls)
+
+
+def test_failed_turn_is_excluded_from_subsequent_prompt_history(agent_db):
+    db, user = agent_db
+
+    class FailingGemini:
+        async def generate(self, **_kwargs):
+            raise RuntimeError("boom")
+
+    failing_service = AgentConversationService(
+        db, user, "agent-token", FailingGemini(), FakeMCP()
+    )
+    with pytest.raises(Exception) as error:
+        asyncio.run(failing_service.process("Find something broken", None))
+    assert getattr(error.value, "status_code", None) == 502
+
+    conversation = db.scalar(
+        select(Conversation).where(Conversation.user_id == user.id)
+    )
+    assert conversation is not None
+    stored_after_failure = db.scalars(
+        select(ConversationMessage).where(
+            ConversationMessage.conversation_id == conversation.id
+        )
+    ).all()
+    assert stored_after_failure == []
+
+    # Simulate a legacy/crashed orphaned prior user turn followed by a new user turn.
+    db.add(
+        ConversationMessage(
+            conversation_id=conversation.id,
+            role="user",
+            content="Orphaned failed request",
+        )
+    )
+    db.add(
+        ConversationMessage(
+            conversation_id=conversation.id,
+            role="user",
+            content="Fresh current request",
+        )
+    )
+    db.commit()
+
+    history = failing_service._history(conversation)
+    assert [entry["parts"][0]["text"] for entry in history] == [
+        "Fresh current request"
+    ]

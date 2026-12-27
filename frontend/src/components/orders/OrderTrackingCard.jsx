@@ -3,6 +3,7 @@ import { Copy, Search } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import Card from '../common/Card'
 import { orderService } from '../../services/orderService'
+import { formatISTDateTime } from '../../utils/formatTime'
 
 const LIFECYCLE = ['PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED']
 const CANCELLABLE = ['PLACED', 'ACCEPTED', 'PREPARING']
@@ -101,7 +102,7 @@ export default function OrderTrackingCard({ initialOrder }) {
           <h2 className="mt-2 font-bold">Order {order.id.slice(0, 8)}</h2>
           <p className="mt-1 break-all font-mono text-xs text-[#718078]">ID: {order.id}</p>
           <p className="mt-1 text-sm text-[#718078]">{order.items?.length || 0} items · ₹{order.final_total}</p>
-          <p className="mt-1 text-xs text-[#718078]">Placed {new Date(order.created_at).toLocaleString()}</p>
+          <p className="mt-1 text-xs text-[#718078]">Placed {formatISTDateTime(order.created_at)}</p>
         </div>
         <div className="flex gap-3">
           <button type="button" onClick={copy} className="flex items-center gap-1 text-xs font-bold text-forest">
@@ -164,7 +165,7 @@ export default function OrderTrackingCard({ initialOrder }) {
           <ul className="mt-2 space-y-1 text-xs text-[#718078]">
             {order.status_history.map((entry, index) => (
               <li key={`${entry.changed_at}-${index}`}>
-                {entry.status.replaceAll('_', ' ')} · {new Date(entry.changed_at).toLocaleString()}
+                {entry.status.replaceAll('_', ' ')} · {formatISTDateTime(entry.changed_at)}
                 {entry.restaurant_id ? ` · ${entry.restaurant_id}` : ''}
               </li>
             ))}

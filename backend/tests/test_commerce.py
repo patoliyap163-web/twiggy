@@ -462,3 +462,41 @@ def test_status_transitions_and_cancel_rules(commerce_client: TestClient):
         transition_order_status(db, order, "DELIVERED")
         with pytest.raises(Exception):
             cancel_order(db, order)
+
+
+def test_stage_synced_eta_remaining_and_utc_timestamps(commerce_client: TestClient):
+    auth = signup(commerce_client, "stage-eta@example.com")
+    h = headers(auth["access_token"])
+    commerce_client.post("/api/cart/items", headers=h, json={"dish_id": "DTEST", "quantity": 1})
+    preview = commerce_client.post("/api/orders/preview", headers=h).json()
+    placed = commerce_client.post(
+        "/api/orders",
+        headers=h,
+        json={"confirmation_id": preview["confirmation_id"], "confirmed": True},
+    ).json()
+    order_id = placed["id"]
+    base_eta = placed["eta_minutes"]
+    assert base_eta is not None and base_eta > 0
+
+    from app.services.commerce_service import serialize_order
+
+    expected = [
+        ("PLACED", base_eta),
+        ("ACCEPTED", max(1, round(base_eta * 0.75))),
+        ("PREPARING", max(1, round(base_eta * 0.50))),
+        ("OUT_FOR_DELIVERY", max(1, round(base_eta * 0.20))),
+        ("DELIVERED", 0),
+    ]
+    with commerce_client.app.state.test_session() as db:
+        order = db.get(Order, order_id)
+        for index, (stage, expected_remaining) in enumerate(expected):
+            if index > 0:
+                transition_order_status(db, order, stage)
+            serialized = serialize_order(db, order)
+            assert serialized["status"] == stage
+            assert serialized["eta_remaining_minutes"] == expected_remaining
+            assert serialized["created_at"].utcoffset() == timedelta(0)
+            assert all(
+                entry["changed_at"].utcoffset() == timedelta(0)
+                for entry in serialized["status_history"]
+            )

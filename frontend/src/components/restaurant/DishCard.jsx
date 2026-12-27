@@ -15,6 +15,7 @@ export default function DishCard({ dish, onAdd, busy, restaurantOpen = true }) {
           <h3 className="font-bold text-ink">{dish.name}</h3>
           <p className="mt-1 text-sm text-[#718078]">
             {dish.veg_type === 'egg' ? 'Egg' : dish.veg_type} · Prep {dish.prep_minutes} min
+            {dish.eta_minutes != null ? ` · ~${dish.eta_minutes} min delivery` : ''}
           </p>
           <p className="mt-3 text-base font-bold text-forest">₹{dish.price}</p>
         </div>

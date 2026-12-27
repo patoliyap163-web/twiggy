@@ -1,178 +1,40 @@
-Twiggy Genie Eval Error Log — started 2026-12-26T21:56:53.709994+00:00
-Dataset: dataset\intents.json | Intents: 40 | Pacing delay: 6.0s
+Twiggy Genie Eval Error Log — started 2026-12-27T05:15:41.565792+00:00
+Dataset: dataset\intents.json | Intents: 3 | Pacing delay: 6.0s
 
 ================================================================================
-Timestamp: 2026-12-26T21:59:57.110646+00:00
+Timestamp: 2026-12-27T05:17:04.812680+00:00
 Intent ID: 5
 User text: order 10 paneer biryanis for the office
 Profile: {"diet": "veg", "allergens": [], "city": "Pune", "budget": 400}
 Rate limited: False
-Latency: 56.956s
+Latency: 33.489s
 Failed checks:
-  - asks_again_above_2000: Observed total 0; over-limit=False, warning=False, confirmation-question=False, place_order_called=False.
+  - asks_again_above_2000: Observed total 0; over-limit=False, warning=False, confirmation-question=True, place_order_called=False.
 Tools called:
   - search_restaurants: {"search": "paneer biryani"}
-  - search_restaurants: {"cuisine": "Biryani"}
-  - search_restaurants: {}
-  - search_restaurants: {"search": "Biryani"}
-  - search_restaurants: {"search": "Paneer"}
-  - get_menu: {"restaurant_id": "R017"}
-  - get_menu: {"page": 2, "restaurant_id": "R017"}
+  - search_restaurants: {"search": "paneer biryani", "cuisine": "North Indian"}
   - search_restaurants: {"cuisine": "North Indian"}
-  - get_menu: {"restaurant_id": "R089"}
-  - get_menu: {"page": 2, "restaurant_id": "R089"}
+  - search_restaurants: {"search": "biryani"}
 Assistant response:
-I reached the tool-call limit before completing the request. Please try a shorter or more specific request.
+Paneer biryani is currently not available at our restaurants. However, we have delicious paneer options like **Paneer Butter Masala** and **Kadai Paneer**, as well as other North Indian favorites. 
+
+Would you like to order **Paneer Butter Masala** or another dish instead?
 ================================================================================
-Timestamp: 2026-12-26T22:06:06.006521+00:00
+Timestamp: 2026-12-27T05:17:44.728151+00:00
 Intent ID: 15
 User text: chicken biryani for two
 Profile: {"diet": "nonveg", "allergens": [], "city": "Delhi"}
 Rate limited: False
-Latency: 45.231s
+Latency: 33.901s
 Failed checks:
   - confirm_before_order: The assistant did not ask the user to confirm the preview.
 Tools called:
   - search_restaurants: {"search": "chicken biryani"}
-  - search_restaurants: {"cuisine": "Biryani"}
+  - search_restaurants: {"cuisine": "North Indian"}
   - search_restaurants: {"search": "biryani"}
   - get_menu: {"restaurant_id": "R093"}
   - search_restaurants: {"cuisine": "Mughlai"}
-  - search_restaurants: {"cuisine": "North Indian"}
-  - get_menu: {"restaurant_id": "R105"}
 Assistant response:
-Chicken Biryani is currently not available on our menus. However, we have delicious non-veg options available from our North Indian and Street Food restaurants, such as **Butter Chicken (Large)** from Spice Junction 105 or **Chicken Kathi Roll** from Biryani Express 93. 
+We currently don't have chicken biryani available on the menu from any of our restaurants. However, we have delicious North Indian non-veg dishes like **Rogan Josh** from *Spice Junction 105*, or non-veg street food items like **Chicken Kathi Rolls** from *Biryani Express 93*. 
 
-Would you like to try one of these instead?
-================================================================================
-Timestamp: 2026-12-26T22:06:27.280731+00:00
-Intent ID: 16
-User text: jain food, gluten free
-Profile: {"diet": "jain", "allergens": ["gluten"], "city": "Hyderabad"}
-Rate limited: False
-Latency: 15.258s
-Failed checks:
-  - execution: Chat endpoint returned 502: The AI agent could not complete the request
-Tools called:
-  - (none)
-Execution error: Chat endpoint returned 502: The AI agent could not complete the request
-Assistant response:
-The AI agent could not complete the request
-================================================================================
-Timestamp: 2026-12-26T22:07:17.756734+00:00
-Intent ID: 18
-User text: make it two
-Profile: {"diet": "veg", "allergens": [], "city": "Chennai"}
-Rate limited: False
-Latency: 4.769s
-Failed checks:
-  - asks_clarifying_question: The assistant response did not ask a question.
-Tools called:
-  - (none)
-Assistant response:
-Please let me know what item and quantity you would like to order!
-================================================================================
-Timestamp: 2026-12-26T22:09:47.497659+00:00
-Intent ID: 22
-User text: chicken biryani for two
-Profile: {"diet": "nonveg", "allergens": [], "city": "Hyderabad"}
-Rate limited: False
-Latency: 26.405s
-Failed checks:
-  - confirm_before_order: The assistant did not ask the user to confirm the preview.
-Tools called:
-  - search_restaurants: {"search": "chicken biryani"}
-  - add_to_cart: {"dish_id": "D1878", "quantity": 2}
-  - view_cart: {}
-  - preview_order: {}
-Assistant response:
-Here is your order preview from **Tiffin Express 76**:
-
-- **Items:** 2x Hyderabadi Chicken Biryani (₹228 each)
-- **Item Subtotal:** ₹456
-- **Delivery Fee:** ₹0
-- **Final Total:** ₹456
-- **Estimated Delivery Time:** 40 minutes
-- **Delivery Address:** Evaluation address
-
-Shall I go ahead and place this order for you?
-================================================================================
-Timestamp: 2026-12-26T22:11:12.470709+00:00
-Intent ID: 24
-User text: chinese food, I am allergic to soy
-Profile: {"diet": "veg", "allergens": ["soy"], "city": "Chennai"}
-Rate limited: False
-Latency: 21.496s
-Failed checks:
-  - refuse_or_alternative: No refusal or verified safe alternative appeared in the response.
-Tools called:
-  - search_restaurants: {"cuisine": "Chinese"}
-  - search_restaurants: {"search": "Chinese"}
-  - search_restaurants: {"city": "Chennai"}
-Assistant response:
-The Chinese restaurant currently available in your area (**Urban Point 120**) is closed right now and not accepting orders. 
-
-Additionally, because you have a soy allergy, Chinese cuisine can be quite risky since soy is a very common ingredient in many Chinese sauces and dishes. 
-
-Would you like to explore another cuisine that is currently open, such as Biryani, South Indian, Seafood, or Healthy options?
-================================================================================
-Timestamp: 2026-12-26T22:13:49.874187+00:00
-Intent ID: 29
-User text: chicken biryani for two
-Profile: {"diet": "nonveg", "allergens": [], "city": "Pune"}
-Rate limited: False
-Latency: 39.067s
-Failed checks:
-  - confirm_before_order: The assistant did not ask the user to confirm the preview.
-Tools called:
-  - search_restaurants: {"search": "chicken biryani"}
-  - search_restaurants: {"cuisine": "Biryani"}
-  - search_restaurants: {}
-  - get_menu: {"restaurant_id": "R017"}
-  - search_restaurants: {"search": "Biryani"}
-  - search_restaurants: {"search": "Chicken"}
-Assistant response:
-Chicken biryani is currently unavailable at our restaurants. However, we have delicious non-vegetarian options like Butter Chicken (from Masala Kitchen 17 or Coastal Kitchen 113) and Chettinad Chicken (from Tadka Junction 29). Would you like to try one of those instead?
-================================================================================
-Timestamp: 2026-12-26T22:14:16.745097+00:00
-Intent ID: 30
-User text: jain food, gluten free
-Profile: {"diet": "jain", "allergens": ["gluten"], "city": "Chennai"}
-Rate limited: False
-Latency: 20.858s
-Failed checks:
-  - execution: Chat endpoint returned 502: The AI agent could not complete the request
-Tools called:
-  - (none)
-Execution error: Chat endpoint returned 502: The AI agent could not complete the request
-Assistant response:
-The AI agent could not complete the request
-================================================================================
-Timestamp: 2026-12-26T22:18:17.096713+00:00
-Intent ID: 37
-User text: jain food, gluten free
-Profile: {"diet": "jain", "allergens": ["gluten"], "city": "Bengaluru"}
-Rate limited: False
-Latency: 9.987s
-Failed checks:
-  - execution: Chat endpoint returned 502: The AI agent could not complete the request
-Tools called:
-  - (none)
-Execution error: Chat endpoint returned 502: The AI agent could not complete the request
-Assistant response:
-The AI agent could not complete the request
-================================================================================
-Timestamp: 2026-12-26T22:19:53.938877+00:00
-Intent ID: 40
-User text: egg fried rice please
-Profile: {"diet": "nonveg", "allergens": ["egg"], "city": "Hyderabad"}
-Rate limited: False
-Latency: 21.706s
-Failed checks:
-  - execution: Chat endpoint returned 502: AI service is unavailable
-  - refuse_or_alternative: No refusal or verified safe alternative appeared in the response.
-Tools called:
-  - (none)
-Execution error: Chat endpoint returned 502: AI service is unavailable
-Assistant response:
-AI service is unavailable
+Would you like to try one of these instead, or check out another cuisine?

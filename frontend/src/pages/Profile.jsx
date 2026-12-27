@@ -4,13 +4,14 @@ import Card from '../components/common/Card'
 import Input from '../components/common/Input'
 import { useAuth } from '../context/useAuth'
 import { authService } from '../services/authService'
+import { SUPPORTED_CITIES } from '../utils/cities'
 
 export default function Profile() {
   const { user, refreshUser, logout } = useAuth()
   const [form, setForm] = useState({
     name: user?.name || '',
     address: user?.address || '',
-    city: user?.city || '',
+    city: SUPPORTED_CITIES.includes(user?.city) ? user.city : SUPPORTED_CITIES[0],
     diet: user?.diet || 'veg',
     budget: user?.default_budget || 500,
     allergens: (user?.allergens || []).join(', '),
@@ -26,6 +27,7 @@ export default function Profile() {
     setMessage('')
     setError('')
     try {
+      const cityChanged = form.city !== user?.city
       await authService.updateProfile({
         ...form,
         budget: Number(form.budget),
@@ -34,8 +36,15 @@ export default function Profile() {
           .map((allergen) => allergen.trim())
           .filter(Boolean),
       })
+      if (cityChanged) {
+        localStorage.removeItem('twiggy_chat_conversation_id')
+      }
       await refreshUser()
-      setMessage('Profile updated.')
+      setMessage(
+        cityChanged
+          ? 'Profile updated. Active chat session cleared for your new city.'
+          : 'Profile updated.',
+      )
     } catch (requestError) {
       setError(requestError.response?.data?.detail || 'Unable to update profile.')
     } finally {
@@ -50,7 +59,15 @@ export default function Profile() {
       <Card className="mt-8 p-6 sm:p-8">
         <form onSubmit={submit} className="grid gap-5 sm:grid-cols-2">
           <Input id="profile-name" label="Name" value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} />
-          <Input id="profile-city" label="City" value={form.city} onChange={(event) => setForm({ ...form, city: event.target.value })} />
+          <label className="block" htmlFor="profile-city">
+            <span className="mb-2 block text-sm font-semibold text-ink">City</span>
+            <select id="profile-city" required value={form.city} onChange={(event) => setForm({ ...form, city: event.target.value })} className="w-full rounded-2xl border border-[#d9e1dc] bg-white px-4 py-3 text-sm outline-none focus:border-forest">
+              {SUPPORTED_CITIES.map((city) => (
+                <option key={city} value={city}>{city}</option>
+              ))}
+            </select>
+            <span className="mt-1 block text-xs text-[#718078]">Supported service cities</span>
+          </label>
           <Input id="profile-address" label="Address" className="sm:col-span-2" value={form.address} onChange={(event) => setForm({ ...form, address: event.target.value })} />
           <label className="block" htmlFor="profile-diet">
             <span className="mb-2 block text-sm font-semibold text-ink">Diet</span>

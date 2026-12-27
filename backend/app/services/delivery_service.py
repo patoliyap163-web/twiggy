@@ -79,6 +79,22 @@ def delivery_eta_minutes(
     return dish.prep_minutes + travel_minutes
 
 
+def _resolved_origin(
+    restaurant: Restaurant,
+    user: User | None,
+    origin: tuple[float, float] | None = None,
+) -> tuple[float, float] | None:
+    if origin is not None:
+        return origin
+    if user is not None:
+        same_city = user.city.strip().casefold() == restaurant.city.strip().casefold()
+        if not same_city:
+            return city_coordinates(restaurant.city)
+        if user.lat is not None and user.lng is not None:
+            return (user.lat, user.lng)
+    return city_coordinates(restaurant.city)
+
+
 def restaurant_eta_minutes(
     db: Session,
     restaurant: Restaurant,
@@ -86,10 +102,7 @@ def restaurant_eta_minutes(
     *,
     origin: tuple[float, float] | None = None,
 ) -> int | None:
-    if origin is None and user is not None and user.lat is not None and user.lng is not None:
-        origin = (user.lat, user.lng)
-    if origin is None:
-        origin = city_coordinates(restaurant.city)
+    resolved_origin = _resolved_origin(restaurant, user, origin)
     dishes = db.scalars(
         select(Dish).where(
             Dish.restaurant_id == restaurant.id,
@@ -100,7 +113,7 @@ def restaurant_eta_minutes(
         eta
         for dish in dishes
         if user is None or not dish_profile_conflicts(dish, user)
-        if (eta := delivery_eta_minutes(dish, restaurant, origin)) is not None
+        if (eta := delivery_eta_minutes(dish, restaurant, resolved_origin)) is not None
     ]
     return min(estimates) if estimates else None
 
@@ -112,11 +125,8 @@ def dish_eta_minutes(
     *,
     origin: tuple[float, float] | None = None,
 ) -> int | None:
-    if origin is None and user is not None and user.lat is not None and user.lng is not None:
-        origin = (user.lat, user.lng)
-    if origin is None:
-        origin = city_coordinates(restaurant.city)
-    return delivery_eta_minutes(dish, restaurant, origin)
+    resolved_origin = _resolved_origin(restaurant, user, origin)
+    return delivery_eta_minutes(dish, restaurant, resolved_origin)
 
 
 def _store_now(simulated_time: str | time | datetime | None = None) -> time:

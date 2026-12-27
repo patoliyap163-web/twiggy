@@ -3,12 +3,13 @@ import { Link } from 'react-router-dom'
 import Card from '../common/Card'
 
 export default function RestaurantCard({ restaurant }) {
+  const accepting = restaurant.accepting_orders ?? restaurant.is_open
   return (
     <Card className="overflow-hidden transition hover:-translate-y-1">
       <div className="h-36 bg-gradient-to-br from-[#dfeade] via-[#eef2df] to-[#f4d8b6]">
         <div className="flex h-full items-end justify-between p-5">
-          <span className={`rounded-full px-3 py-1 text-xs font-bold ${restaurant.is_open ? 'bg-white text-forest' : 'bg-[#f4dfd8] text-[#9b3e32]'}`}>
-            {restaurant.is_open ? 'Open now' : 'Closed'}
+          <span className={`rounded-full px-3 py-1 text-xs font-bold ${accepting ? 'bg-white text-forest' : 'bg-[#f4dfd8] text-[#9b3e32]'}`}>
+            {accepting ? 'Accepting orders' : 'Closed'}
           </span>
           <span className="flex items-center gap-1 rounded-full bg-white px-3 py-1 text-xs font-bold text-ink">
             <Star className="h-3.5 w-3.5 fill-orange text-orange" /> {restaurant.rating}
@@ -29,11 +30,18 @@ export default function RestaurantCard({ restaurant }) {
             Price · {'₹'.repeat(restaurant.price_band)}
           </span>
         </div>
-        <div className="mt-5 flex items-center justify-between">
-          <span className="flex items-center gap-1.5 text-xs font-semibold text-[#718078]">
-            <Clock3 className="h-4 w-4" /> {restaurant.open_hours}
-          </span>
-          <Link to={`/restaurants/${restaurant.id}`} className="text-sm font-bold text-forest">
+        <div className="mt-5 flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-[#718078]">
+            <span className="flex items-center gap-1">
+              <Clock3 className="h-4 w-4" /> {restaurant.open_hours}
+            </span>
+            {restaurant.eta_minutes != null && (
+              <span className="rounded-full bg-sage px-2 py-0.5 text-forest">
+                ~{restaurant.eta_minutes} min
+              </span>
+            )}
+          </div>
+          <Link to={`/restaurants/${restaurant.id}`} className="shrink-0 text-sm font-bold text-forest">
             View menu →
           </Link>
         </div>

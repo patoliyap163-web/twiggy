@@ -1,4 +1,4 @@
-import { Bot, Mic, Send, Sparkles, Volume2, VolumeX } from 'lucide-react'
+import { Bot, Mic, RotateCcw, Send, Sparkles, Volume2, VolumeX } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { useLocation } from 'react-router-dom'
 import ReactMarkdown from 'react-markdown'
@@ -9,6 +9,136 @@ import { chatService } from '../services/chatService'
 import { orderService } from '../services/orderService'
 import { useCart } from '../context/useCart'
 import { useToast } from '../context/useToast'
+import { formatISTDateTime } from '../utils/formatTime'
+
+const INITIAL_GREETING = {
+  role: 'assistant',
+  content: 'Hi, I’m Twiggy Genie. What would you like to eat today?',
+}
+
+function formatToolSummary(activity) {
+  const args = activity.arguments || {}
+  const result = activity.result || {}
+  if (activity.status === 'failed' || result.error) {
+    return `${activity.tool}: ${result.error || 'failed'}`
+  }
+  if (activity.status === 'running') {
+    const labels = {
+      search_restaurants: 'Searching restaurants…',
+      get_menu: `Checking menu for ${args.restaurant_id || 'restaurant'}…`,
+      add_to_cart: 'Adding item to cart…',
+      update_cart_item: 'Updating cart item…',
+      remove_cart_item: 'Removing item from cart…',
+      clear_cart: 'Clearing cart…',
+      view_cart: 'Checking cart…',
+      preview_order: 'Preparing order preview…',
+      acknowledge_high_value_order: 'Recording high-value acknowledgment…',
+      place_order: 'Placing order…',
+      track_order: `Tracking order ${args.order_id ? `#${String(args.order_id).slice(0, 8)}` : ''}…`,
+      list_orders: 'Checking your orders…',
+      cancel_order: 'Cancelling order…',
+      get_usual_orders: 'Checking your usual order…',
+    }
+    return labels[activity.tool] || `Running ${activity.tool}…`
+  }
+  switch (activity.tool) {
+    case 'search_restaurants': {
+      const descriptor = [args.cuisine, args.search].filter(Boolean).join(' ')
+      const location = args.city ? ` in ${args.city}` : ''
+      const count = result.total ?? result.items?.length
+      const suffix = count != null ? ` (${count} found)` : ''
+      return `Searched${descriptor ? ` ${descriptor}` : ''} restaurants${location}${suffix}`
+    }
+    case 'get_menu': {
+      const restaurantName = result.restaurant?.name || args.restaurant_id || 'restaurant'
+      const count = result.items?.length
+      return `Checked menu for ${restaurantName}${count != null ? ` (${count} dishes)` : ''}`
+    }
+    case 'add_to_cart': {
+      const added = result.items?.find((item) => item.dish_id === args.dish_id)
+      const label = added?.dish_name || args.dish_id || 'item'
+      const qty = args.quantity ?? added?.quantity
+      return `Added ${label}${qty ? ` ×${qty}` : ''} to cart`
+    }
+    case 'update_cart_item': {
+      const updated = result.items?.find((item) => item.dish_id === args.dish_id)
+      const label = updated?.dish_name || args.dish_id || 'item'
+      return `Updated ${label} quantity to ${args.quantity ?? updated?.quantity ?? ''}`.trim()
+    }
+    case 'remove_cart_item':
+      return `Removed ${args.dish_id || 'item'} from cart`
+    case 'clear_cart':
+      return 'Cleared cart'
+    case 'view_cart':
+      return result.subtotal != null ? `Checked cart (₹${result.subtotal})` : 'Checked cart'
+    case 'preview_order':
+      return result.final_total != null
+        ? `Prepared order preview (₹${result.final_total})`
+        : 'Prepared order preview'
+    case 'acknowledge_high_value_order':
+      return 'Recorded high-value order acknowledgment'
+    case 'place_order':
+      return result.id ? `Placed order #${String(result.id).slice(0, 8)}` : 'Placed order'
+    case 'track_order':
+      return result.id
+        ? `Tracked order #${String(result.id).slice(0, 8)} (${String(result.status || '').replaceAll('_', ' ')})`
+        : 'Tracked order'
+    case 'list_orders':
+      return `Listed orders (${result.total ?? result.orders?.length ?? 0} found)`
+    case 'cancel_order':
+      return result.id ? `Cancelled order #${String(result.id).slice(0, 8)}` : 'Cancelled order'
+    case 'get_usual_orders':
+      return result.has_history
+        ? `Found usual: ${result.dish_name} from ${result.restaurant_name}`
+        : 'No usual order history yet'
+    default:
+      return activity.tool
+  }
+}
+
+function ToolActivityPanel({ activities }) {
+  const [showRaw, setShowRaw] = useState(false)
+  return (
+    <details className="mt-3 rounded-2xl bg-white/80 p-3 text-xs text-[#53635b]">
+      <summary className="cursor-pointer font-semibold">
+        Tool activity ({activities.length})
+      </summary>
+      <div className="mt-2 space-y-1.5">
+        {activities.map((activity) => (
+          <div key={activity.id} className="border-t border-[#e7ece8] pt-1.5">
+            <p className="flex items-start gap-2">
+              <span aria-hidden="true" className="shrink-0">
+                {activity.status === 'running' ? '◌' : activity.status === 'failed' ? '!' : '✓'}
+              </span>
+              <span className="min-w-0 flex-1">{formatToolSummary(activity)}</span>
+            </p>
+            {showRaw && (
+              <div className="mt-1 space-y-1 pl-5">
+                {activity.arguments && (
+                  <pre className="overflow-x-auto whitespace-pre-wrap rounded bg-[#f5f8f6] p-1.5 text-[10px]">
+                    {JSON.stringify(activity.arguments, null, 2)}
+                  </pre>
+                )}
+                {activity.result && (
+                  <pre className="overflow-x-auto whitespace-pre-wrap rounded bg-[#f5f8f6] p-1.5 text-[10px]">
+                    {JSON.stringify(activity.result, null, 2)}
+                  </pre>
+                )}
+              </div>
+            )}
+          </div>
+        ))}
+        <button
+          type="button"
+          onClick={() => setShowRaw((current) => !current)}
+          className="mt-1 text-[11px] font-semibold text-forest underline"
+        >
+          {showRaw ? 'Hide raw JSON' : 'Raw JSON'}
+        </button>
+      </div>
+    </details>
+  )
+}
 
 function LiveOrderProgress({ initialOrder }) {
   const [order, setOrder] = useState(initialOrder)
@@ -30,17 +160,25 @@ function LiveOrderProgress({ initialOrder }) {
     return () => controller.abort()
   }, [order?.id, order?.status])
 
+  const etaValue = order.eta_remaining_minutes ?? order.eta_minutes
+
   return (
     <div className="mt-2 rounded-xl bg-sage/60 p-3 text-xs">
       <p className="font-bold">Live order status: {order.status?.replaceAll('_', ' ')}</p>
-      {order.eta_minutes != null && <p className="mt-1">Estimated delivery: about {order.eta_minutes} minutes</p>}
+      {order.status === 'DELIVERED' ? (
+        <p className="mt-1 font-semibold text-forest">Delivered</p>
+      ) : order.status === 'CANCELLED' ? (
+        <p className="mt-1 text-red-700">Cancelled</p>
+      ) : etaValue != null ? (
+        <p className="mt-1">Estimated delivery: about {etaValue} minutes</p>
+      ) : null}
       {order.status_history?.length > 0 && (
         <details className="mt-2">
           <summary className="cursor-pointer font-semibold">Stage history</summary>
           <ul className="mt-1 space-y-1">
             {order.status_history.map((entry, index) => (
               <li key={`${entry.changed_at}-${index}`}>
-                {entry.status.replaceAll('_', ' ')} · {new Date(entry.changed_at).toLocaleString()}
+                {entry.status.replaceAll('_', ' ')} · {formatISTDateTime(entry.changed_at)}
               </li>
             ))}
           </ul>
@@ -56,9 +194,7 @@ export default function Chat() {
   const [conversationId, setConversationId] = useState(
     () => localStorage.getItem('twiggy_chat_conversation_id'),
   )
-  const [messages, setMessages] = useState([
-    { role: 'assistant', content: 'Hi, I’m Twiggy Genie. What would you like to eat today?' },
-  ])
+  const [messages, setMessages] = useState([INITIAL_GREETING])
   const [input, setInput] = useState(
     location.state?.trackOrderId
       ? `Track order with order id ${location.state.trackOrderId}`
@@ -98,6 +234,18 @@ export default function Chat() {
       window.speechSynthesis?.cancel()
     }
   }, [showToast])
+
+  const startNewChat = () => {
+    localStorage.removeItem('twiggy_chat_conversation_id')
+    setConversationId(null)
+    setMessages([INITIAL_GREETING])
+    setInput('')
+    if (voiceActive) {
+      recognitionRef.current?.stop()
+      setVoiceActive(false)
+    }
+    window.speechSynthesis?.cancel()
+  }
 
   const toggleVoice = () => {
     const recognition = recognitionRef.current
@@ -199,7 +347,14 @@ export default function Chat() {
               const existingIndex = activities.findIndex((entry) => entry.id === activity.id)
               const updated = [...activities]
               if (existingIndex === -1) updated.push(activity)
-              else updated[existingIndex] = activity
+              else {
+                const existing = updated[existingIndex]
+                updated[existingIndex] = {
+                  ...existing,
+                  ...activity,
+                  arguments: activity.arguments ?? existing?.arguments,
+                }
+              }
               next[next.length - 1] = { ...last, activities: updated }
             }
             return next
@@ -234,9 +389,19 @@ export default function Chat() {
 
   return (
     <div className="mx-auto flex max-w-5xl flex-col px-5 py-8 lg:px-8" style={{ minHeight: 'calc(100vh - 5rem)' }}>
-      <div className="mb-6">
-        <p className="flex items-center gap-2 text-sm font-bold text-orange"><Sparkles className="h-4 w-4" /> AI concierge</p>
-        <h1 className="mt-1 text-3xl font-bold">Twiggy Genie</h1>
+      <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <p className="flex items-center gap-2 text-sm font-bold text-orange"><Sparkles className="h-4 w-4" /> AI concierge</p>
+          <h1 className="mt-1 text-3xl font-bold">Twiggy Genie</h1>
+        </div>
+        <button
+          type="button"
+          onClick={startNewChat}
+          disabled={busy}
+          className="inline-flex items-center gap-2 rounded-full border border-[#d9e1dc] bg-white px-4 py-2 text-sm font-semibold text-forest disabled:opacity-50"
+        >
+          <RotateCcw className="h-4 w-4" /> New Chat
+        </button>
       </div>
       <Card className="flex min-h-[520px] flex-1 flex-col overflow-hidden">
         <div className="flex-1 space-y-4 overflow-y-auto p-5 sm:p-7">
@@ -254,28 +419,7 @@ export default function Chat() {
                   <p>{message.content}</p>
                 )}
                 {message.activities?.length > 0 && (
-                  <details className="mt-3 rounded-2xl bg-white/80 p-3 text-xs text-[#53635b]">
-                    <summary className="cursor-pointer font-semibold">
-                      Tool activity ({message.activities.length})
-                    </summary>
-                    <div className="mt-2 space-y-2">
-                      {message.activities.map((activity) => (
-                        <div key={activity.id} className="border-t border-[#e7ece8] pt-2">
-                          <p className="flex items-center gap-2">
-                            <span aria-hidden="true">
-                              {activity.status === 'running' ? '◌' : activity.status === 'failed' ? '!' : '✓'}
-                            </span>
-                            <span className="font-semibold">{activity.tool}</span>
-                            <span className="ml-auto text-[#718078]">
-                              {activity.status === 'running' ? 'In progress' : activity.status === 'failed' ? 'Needs attention' : 'Done'}
-                            </span>
-                          </p>
-                          {activity.arguments && <pre className="mt-1 overflow-x-auto whitespace-pre-wrap text-[10px]">{JSON.stringify(activity.arguments, null, 2)}</pre>}
-                          {activity.result && <pre className="mt-1 overflow-x-auto whitespace-pre-wrap text-[10px]">{JSON.stringify(activity.result, null, 2)}</pre>}
-                        </div>
-                      ))}
-                    </div>
-                  </details>
+                  <ToolActivityPanel activities={message.activities} />
                 )}
                 {message.preview && (
                   <div className="mt-3 rounded-2xl bg-white/80 p-3 text-xs text-ink">

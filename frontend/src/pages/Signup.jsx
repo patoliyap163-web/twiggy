@@ -4,6 +4,7 @@ import { Link, useNavigate } from 'react-router-dom'
 import Button from '../components/common/Button'
 import Input from '../components/common/Input'
 import { useAuth } from '../context/useAuth'
+import { SUPPORTED_CITIES } from '../utils/cities'
 
 export default function Signup() {
   const { signup } = useAuth()
@@ -13,7 +14,7 @@ export default function Signup() {
     email: '',
     password: '',
     address: '',
-    city: '',
+    city: SUPPORTED_CITIES[0],
     diet: 'veg',
     allergens: [],
     budget: 500,
@@ -56,7 +57,15 @@ export default function Signup() {
           <Input id="name" label="Name" required value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} />
           <Input id="email" label="Email" type="email" required value={form.email} onChange={(event) => setForm({ ...form, email: event.target.value })} />
           <Input id="password" label="Password" type="password" required minLength={8} value={form.password} onChange={(event) => setForm({ ...form, password: event.target.value })} />
-          <Input id="city" label="City" required value={form.city} onChange={(event) => setForm({ ...form, city: event.target.value })} />
+          <label className="block" htmlFor="city">
+            <span className="mb-2 block text-sm font-semibold text-ink">City</span>
+            <select id="city" required value={form.city} onChange={(event) => setForm({ ...form, city: event.target.value })} className="w-full rounded-2xl border border-[#d9e1dc] bg-white px-4 py-3 text-sm outline-none focus:border-forest">
+              {SUPPORTED_CITIES.map((city) => (
+                <option key={city} value={city}>{city}</option>
+              ))}
+            </select>
+            <span className="mt-1 block text-xs text-[#718078]">Supported service cities</span>
+          </label>
           <Input id="address" label="Address" required className="sm:col-span-2" value={form.address} onChange={(event) => setForm({ ...form, address: event.target.value })} />
           <label className="block" htmlFor="diet">
             <span className="mb-2 block text-sm font-semibold text-ink">Diet</span>

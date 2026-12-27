@@ -32,6 +32,7 @@ class RestaurantSearchItemOutput(MCPOutput):
     open_hours: str
     eta_minutes: int | None = None
     matching_dishes: list[MatchingDishOutput] = Field(default_factory=list)
+    top_compatible_dishes: list[MatchingDishOutput] = Field(default_factory=list)
 
 
 class RestaurantSearchOutput(MCPOutput):
@@ -40,6 +41,7 @@ class RestaurantSearchOutput(MCPOutput):
     page_size: int
     total: int
     pages: int
+    available_cuisines_in_city: list[str] = Field(default_factory=list)
 
 
 class MenuRestaurantOutput(MCPOutput):

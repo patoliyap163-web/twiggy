@@ -298,21 +298,29 @@ def order_eta_minutes(
     return max(estimates) if estimates else None
 
 
+def _stage_eta_remaining_minutes(
+    eta_minutes: int | None,
+    status: str,
+) -> int | None:
+    if status in {"DELIVERED", "CANCELLED"}:
+        return 0
+    if eta_minutes is None:
+        return None
+    if status == "PLACED":
+        return eta_minutes
+    multipliers = {
+        "ACCEPTED": 0.75,
+        "PREPARING": 0.50,
+        "OUT_FOR_DELIVERY": 0.20,
+    }
+    factor = multipliers.get(status, 1.0)
+    return max(1, round(eta_minutes * factor))
+
+
 def serialize_order(db: Session, order: Order) -> dict:
     advance_order_lifecycle(db, order)
     db.flush()
-    elapsed_minutes = max(
-        0,
-        int(
-            (datetime.now(UTC) - _utc_datetime(order.created_at)).total_seconds()
-            // 60
-        ),
-    )
-    eta_remaining = (
-        max(0, order.eta_minutes - elapsed_minutes)
-        if order.eta_minutes is not None
-        else None
-    )
+    eta_remaining = _stage_eta_remaining_minutes(order.eta_minutes, order.status)
     return {
         "id": order.id,
         "user_id": order.user_id,
@@ -322,8 +330,8 @@ def serialize_order(db: Session, order: Order) -> dict:
         "delivery_fee": order.delivery_fee,
         "final_total": order.final_total,
         "delivery_address": order.delivery_address,
-        "created_at": order.created_at,
-        "updated_at": order.updated_at,
+        "created_at": _utc_datetime(order.created_at),
+        "updated_at": _utc_datetime(order.updated_at),
         "eta_minutes": order.eta_minutes,
         "eta_remaining_minutes": eta_remaining,
         "items": [
@@ -341,7 +349,7 @@ def serialize_order(db: Session, order: Order) -> dict:
             {
                 "id": event.id,
                 "status": event.status,
-                "changed_at": event.changed_at,
+                "changed_at": _utc_datetime(event.changed_at),
             }
             for event in order.status_history
         ],

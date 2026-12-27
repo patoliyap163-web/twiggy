@@ -55,6 +55,7 @@ export default function RestaurantDetails() {
   if (restaurantState.loading || menuState.loading) return <LoadingState label="Loading restaurant..." />
   if (restaurantState.error) return <div className="mx-auto max-w-5xl px-5 py-10"><ErrorState message={restaurantState.error} onRetry={restaurantState.execute} /></div>
   const restaurant = restaurantState.data
+  const accepting = restaurant.accepting_orders ?? restaurant.is_open
 
   return (
     <div className="mx-auto max-w-7xl px-5 py-8 lg:px-8">
@@ -66,6 +67,11 @@ export default function RestaurantDetails() {
             <div className="mt-4 flex flex-wrap gap-3 text-sm text-[#617069]">
               <span className="flex items-center gap-1.5"><Star className="h-4 w-4 fill-orange text-orange" /> {restaurant.rating}</span>
               <span className="flex items-center gap-1.5"><Clock3 className="h-4 w-4" /> {restaurant.open_hours}</span>
+              {restaurant.eta_minutes != null && (
+                <span className="rounded-full bg-white/80 px-2.5 py-0.5 font-semibold text-forest">
+                  ~{restaurant.eta_minutes} min
+                </span>
+              )}
               <span
                 title={`Relative price level ${restaurant.price_band} of 3`}
                 aria-label={`Relative price level ${restaurant.price_band} of 3`}
@@ -74,13 +80,13 @@ export default function RestaurantDetails() {
               </span>
             </div>
           </div>
-          <span className={`w-fit rounded-full px-4 py-2 text-sm font-bold ${restaurant.is_open ? 'bg-white text-forest' : 'bg-[#f4dfd8] text-[#9b3e32]'}`}>
-            {restaurant.is_open ? 'Open now' : 'Closed'}
+          <span className={`w-fit rounded-full px-4 py-2 text-sm font-bold ${accepting ? 'bg-white text-forest' : 'bg-[#f4dfd8] text-[#9b3e32]'}`}>
+            {accepting ? 'Accepting orders' : 'Closed'}
           </span>
         </div>
-        {!restaurant.is_open && (
+        {!accepting && (
             <p className="mt-3 text-sm font-semibold text-[#9b3e32]">
-              This restaurant is currently closed. Listed hours: {restaurant.open_hours}.
+              This restaurant is currently closed and not accepting orders. Listed hours: {restaurant.open_hours}.
             </p>
         )}
       </section>
@@ -97,7 +103,7 @@ export default function RestaurantDetails() {
         {menuState.error && <ErrorState message={menuState.error} onRetry={menuState.execute} />}
         {!menuState.error && menuState.data?.items?.length ? (
           <div className="grid gap-4 md:grid-cols-2">
-            {menuState.data.items.map((dish) => <DishCard key={dish.id} dish={dish} busy={adding === dish.id} restaurantOpen={restaurant.is_open} onAdd={addDish} />)}
+            {menuState.data.items.map((dish) => <DishCard key={dish.id} dish={dish} busy={adding === dish.id} restaurantOpen={accepting} onAdd={addDish} />)}
           </div>
         ) : !menuState.loading ? (
           <div className="rounded-4xl border border-dashed border-[#d9e1dc] bg-white px-6 py-14 text-center">

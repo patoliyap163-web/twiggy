@@ -371,13 +371,20 @@ def test_search_restaurants_and_menu_tools(mcp_client: TestClient):
         "D005": True,
     }
 
-    wrong_city = rpc(
+    cross_city_menu = rpc(
         mcp_client,
         token,
         "tools/call",
         {"name": "get_menu", "arguments": {"restaurant_id": "R002"}},
     )
-    assert wrong_city.json()["result"]["isError"] is True
+    assert cross_city_menu.json()["result"]["isError"] is False
+    cross_city_payload = json.loads(
+        cross_city_menu.json()["result"]["content"][0]["text"]
+    )
+    assert cross_city_payload["restaurant"]["id"] == "R002"
+    # Cross-city ETA uses the restaurant's city center (Mumbai), not Bengaluru->Mumbai distance.
+    assert cross_city_payload["restaurant"]["eta_minutes"] is not None
+    assert cross_city_payload["restaurant"]["eta_minutes"] < 400
     explicit_city = rpc(
         mcp_client,
         token,
@@ -388,6 +395,24 @@ def test_search_restaurants_and_menu_tools(mcp_client: TestClient):
         },
     )
     assert explicit_city.json()["result"]["isError"] is False
+
+    # Open restaurant search without a search term includes top_compatible_dishes.
+    assert default_city_payload["items"][0]["top_compatible_dishes"]
+    assert all(
+        dish["profile_compatible"]
+        for dish in default_city_payload["items"][0]["top_compatible_dishes"]
+    )
+
+    # Zero-match search includes available_cuisines_in_city to avoid blind guessing.
+    no_match = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {"name": "search_restaurants", "arguments": {"city": "Bengaluru", "cuisine": "Martian"}},
+    )
+    no_match_payload = json.loads(no_match.json()["result"]["content"][0]["text"])
+    assert no_match_payload["total"] == 0
+    assert "South Indian" in no_match_payload["available_cuisines_in_city"]
 
 
 def test_search_restaurants_matches_cuisine_and_available_dish_names(

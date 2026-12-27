@@ -840,13 +840,14 @@ def _start_local_backend(temp_dir: Path) -> tuple[subprocess.Popen, str, Path]:
     return process, base_url, log_path
 
 
-def _write_report(report: dict[str, Any]) -> None:
+def _write_report(report: dict[str, Any], *, update_readme: bool = True) -> None:
     REPORT_FILE.parent.mkdir(parents=True, exist_ok=True)
     REPORT_FILE.write_text(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    _write_readme_summary(report)
+    if update_readme:
+        _write_readme_summary(report)
     print(f"Full report saved to {REPORT_FILE}")
     print(json.dumps(report, ensure_ascii=False, indent=2))
 
@@ -896,8 +897,30 @@ def _write_readme_summary(report: dict[str, Any]) -> None:
     )
 
 
+def _parse_intent_ids(raw_ids: str) -> list[int]:
+    parsed: list[int] = []
+    for part in raw_ids.split(","):
+        clean = part.strip()
+        if not clean:
+            continue
+        value = int(clean)
+        if value <= 0:
+            raise ValueError(f"Intent ID must be positive: {clean}")
+        if value not in parsed:
+            parsed.append(value)
+    if not parsed:
+        raise ValueError("At least one valid intent ID must be provided with --ids")
+    return parsed
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the 40-intent Twiggy evaluation.")
+    parser.add_argument(
+        "--ids",
+        type=str,
+        default=None,
+        help="Comma-separated intent IDs to run (e.g. --ids 5,15,22).",
+    )
     parser.add_argument(
         "--pacing-delay",
         type=float,
@@ -936,6 +959,18 @@ def main() -> None:
         parser.error("token pricing rates cannot be negative")
 
     intents = _load_intents()
+    is_subset = False
+    if args.ids is not None:
+        try:
+            selected_ids = _parse_intent_ids(args.ids)
+        except ValueError as error:
+            parser.error(str(error))
+        intent_by_id = {int(intent["id"]): intent for intent in intents}
+        missing_ids = [intent_id for intent_id in selected_ids if intent_id not in intent_by_id]
+        if missing_ids:
+            parser.error(f"Unknown intent IDs: {missing_ids}")
+        intents = [intent_by_id[intent_id] for intent_id in selected_ids]
+        is_subset = True
     dishes = json.loads((DATASET_DIR / "dishes.json").read_text(encoding="utf-8"))
     with tempfile.TemporaryDirectory(prefix="twiggy-eval-") as temporary:
         temp_dir = Path(temporary)
@@ -951,7 +986,7 @@ def main() -> None:
                     output_rate_per_million=args.output_usd_per_million,
                 )
             )
-            _write_report(report)
+            _write_report(report, update_readme=not is_subset)
         finally:
             process.terminate()
             try:

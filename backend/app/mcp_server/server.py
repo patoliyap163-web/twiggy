@@ -223,6 +223,7 @@ def search_restaurants(
             eta = restaurant_eta_minutes(db, restaurant, user)
             if max_eta is not None and (eta is None or eta > max_eta):
                 continue
+            accepting = restaurant_accepting_orders(restaurant)
             matching_dishes = []
             if matching_pattern is not None:
                 dishes = db.scalars(
@@ -249,6 +250,34 @@ def search_restaurants(
                     }
                     for dish in dishes
                 ]
+            top_compatible_dishes = []
+            if restaurant.is_open and accepting:
+                available_dishes = db.scalars(
+                    select(Dish)
+                    .where(
+                        Dish.restaurant_id == restaurant.id,
+                        Dish.is_available.is_(True),
+                    )
+                    .order_by(Dish.rating.desc(), Dish.name, Dish.id)
+                )
+                for dish in available_dishes:
+                    if dish_profile_conflicts(dish, user):
+                        continue
+                    top_compatible_dishes.append(
+                        {
+                            "id": dish.id,
+                            "name": dish.name,
+                            "price": dish.price,
+                            "veg_type": dish.veg_type,
+                            "jain_friendly": dish.jain_friendly,
+                            "allergens": dish.allergens,
+                            "prep_minutes": dish.prep_minutes,
+                            "eta_minutes": dish_eta_minutes(dish, restaurant, user),
+                            "profile_compatible": True,
+                        }
+                    )
+                    if len(top_compatible_dishes) >= 4:
+                        break
             items.append(
                 {
                     "id": restaurant.id,
@@ -259,25 +288,40 @@ def search_restaurants(
                     "rating": restaurant.rating,
                     "price_band": restaurant.price_band,
                     "is_open": restaurant.is_open,
-                    "accepting_orders": restaurant_accepting_orders(restaurant),
+                    "accepting_orders": accepting,
                     "open_hours": restaurant.open_hours,
                     "eta_minutes": eta,
                     "matching_dishes": matching_dishes,
+                    "top_compatible_dishes": top_compatible_dishes,
                 }
             )
         total = len(items)
+        available_cuisines_in_city: list[str] = []
+        if total == 0:
+            available_cuisines_in_city = sorted(
+                {
+                    cuisine_name
+                    for cuisine_name in db.scalars(
+                        select(Restaurant.cuisine)
+                        .where(Restaurant.city.ilike(requested_city))
+                        .distinct()
+                    )
+                    if cuisine_name
+                }
+            )
         return RestaurantSearchOutput.model_validate(sanitize_tool_payload({
             "items": items[(page - 1) * page_size : page * page_size],
             "page": page,
             "page_size": page_size,
             "total": total,
             "pages": math.ceil(total / page_size) if total else 0,
+            "available_cuisines_in_city": available_cuisines_in_city,
         }))
 
 
 @mcp.tool(
     name="get_menu",
-    description="Get a restaurant menu, defaulting to the authenticated user's saved city and flagging dishes that conflict with their saved diet or allergens.",
+    description="Get a restaurant menu by restaurant_id, flagging dishes that conflict with the authenticated user's saved diet or allergens.",
 )
 def get_menu(
     restaurant_id: Annotated[str, Field(min_length=1, max_length=16)],
@@ -292,9 +336,7 @@ def get_menu(
         restaurant = db.get(Restaurant, restaurant_id)
         if restaurant is None:
             raise ToolError("Restaurant not found")
-        requested_city = city.strip() if city else user.city
-        if restaurant.city.casefold() != requested_city.casefold():
-            raise ToolError("Restaurant not found in the requested city")
+        del city
 
         query = select(Dish).where(Dish.restaurant_id == restaurant_id)
         if category:

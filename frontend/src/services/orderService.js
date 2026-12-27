@@ -2,6 +2,8 @@ import api from './api'
 
 export const orderService = {
   preview: (payload = {}) => api.post('/api/orders/preview', payload),
+  acknowledgeHighValue: (payload) =>
+    api.post('/api/orders/acknowledge-high-value', payload),
   place: (payload = {}) => api.post('/api/orders', payload),
   list: () => api.get('/api/orders'),
   get: (orderId) => api.get(`/api/orders/${orderId}`),
