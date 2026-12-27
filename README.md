@@ -16,21 +16,19 @@ MCP Python server using streamable HTTP.
 - Argon2id password hashing and expiring JWT access tokens
 - Fresh evaluation users from `POST /api/eval/token`
 - Restaurant discovery and menu filtering
-- Authenticated carts, checkout previews, orders, and lifecycle tracking
+- Authenticated carts, checkout previews, orders, and simulated lifecycle tracking
+- City-defaulted user coordinates and distance/preparation-based delivery ETA
 - Deterministic diet/allergen cart guardrails and high-value checkout acknowledgment
-- Authenticated MCP server foundation with Streamable HTTP at `/mcp`
-- MCP tools for discovery, menus, carts, checkout, tracking, and cancellation
-- Gemini-powered authenticated chat with persisted, user-owned conversations
-
-## Planned features
-
-- Further frontend integration
+- Typed authenticated MCP tools for discovery, menus, cart edits, checkout, order
+  tracking, and safe usual-order suggestions
+- Gemini-powered streaming chat with live tool traces, voice input/output, and
+  persisted, user-owned conversations
 
 ## Technology stack
 
 - React, Vite, JavaScript, Tailwind CSS
 - Python, FastAPI, SQLAlchemy, Pydantic
-- Google Gemini via `google-genai`
+- Google Gemini via `google-genai` (model selected with `GEMINI_MODEL`)
 - Official MCP Python SDK with streamable HTTP
 - SQLite locally and PostgreSQL in production
 - Pytest and Python evaluation scripts
@@ -148,11 +146,13 @@ python -m uvicorn app.main:app --reload
 Connect an MCP client to `http://127.0.0.1:8000/mcp/` with the access token from
 signup, login, or `/api/eval/token`.
 
-Available MCP tools:
+Available MCP tools (all expose typed input and output schemas):
 
 - `search_restaurants`: search and filter restaurants.
 - `get_menu`: retrieve a restaurant menu and dish dietary details.
 - `add_to_cart`: add a dish to the current user's cart.
+- `update_cart_item`, `remove_cart_item`, and `clear_cart`: safely edit the user's
+  single-restaurant cart.
 - `view_cart`: view the current user's cart.
 - `preview_order`: calculate and persist an expiring checkout preview.
 - `acknowledge_high_value_order`: separately acknowledge a high-value checkout warning.
@@ -160,6 +160,15 @@ Available MCP tools:
 - `track_order`: retrieve an owned order and its status.
 - `cancel_order`: cancel an eligible owned order.
 - `list_orders`: list orders owned by the authenticated user.
+- `get_usual_orders`: suggest a compatible dish from the user's order history.
+
+Restaurant and menu discovery expose availability and an ETA derived from dish
+preparation time, Haversine distance from the user's saved coordinates (or city
+center), and a delivery buffer. `max_eta` is supported by REST and MCP search.
+Coordinates default for Bengaluru, Mumbai, Delhi, Chennai, Hyderabad, and Pune.
+The configurable `STORE_SIMULATED_TIME` defaults to `13:00` India time for
+deterministic store-hours checks in tests/evaluations; set it to `real` to use
+the current India local time. Overnight opening-hour ranges are supported.
 
 Checkout previews are persistent database confirmations and expire after
 `CONFIRMATION_EXPIRY_SECONDS` (15 minutes by default). The raw confirmation ID
@@ -200,7 +209,7 @@ simulated and structural rather than a live database integration test.
 ## Gemini chat API
 
 Configure `GEMINI_API_KEY`, `GEMINI_MODEL`, and `MCP_URL` before using the agent.
-`GEMINI_MODEL` defaults to `gemini-2.5-flash` and `MCP_URL` defaults to
+`GEMINI_MODEL` defaults to `gemini-3.5-flash-lite` and `MCP_URL` defaults to
 `http://127.0.0.1:8000/mcp`.
 
 Send an authenticated request:
@@ -215,7 +224,15 @@ Authorization: Bearer <JWT_ACCESS_TOKEN>
 ```
 
 The response contains `conversation_id`, assistant `response`, and optional
-`confirmation_required`, `preview`, `cart`, and `order` fields.
+`confirmation_required`, `preview`, `cart`, `cart_action`, `order`, `orders`,
+`tool_trace`, and (when `X-Eval-Trace: true`) Gemini `usage_metadata` fields.
+
+The streaming endpoint, `POST /api/chat/stream`, emits `text`, `tool_call`,
+`tool_result`, and `meta` server-sent events. The React chat displays a
+collapsible tool trace, offers browser-native speech recognition and spoken
+replies where supported, and keeps a meal-time suggestion and safe usual-order
+shortcut on Home. Order detail tracking also listens to authenticated status
+events at `/api/orders/{order_id}/events` and continues polling as a fallback.
 
 The agent uses the existing authenticated MCP endpoint and forwards the caller's
 bearer token. Conversations and pending previews are stored by user and
@@ -237,16 +254,45 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 ## Actual evaluation results
 
-- Score: **3 / 40 passed**.
-- Passed intent IDs: 1, 3, 4.
-- Failed intent IDs: 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40.
-- Average tool calls: 0.2.
-- Average latency: 36.324 seconds.
+- Score: **30 / 40 passed**.
+- Pass rate: **75.0%**.
+- Constraint violations: 7 ({'asks_again_above_2000': 1, 'asks_clarifying_question': 1, 'confirm_before_order': 3, 'refuse_or_alternative': 2}).
+- Passed intent IDs: 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 17, 19, 20, 21, 23, 25, 26, 27, 28, 31, 32, 33, 34, 35, 36, 38, 39.
+- Failed intent IDs: 5, 15, 16, 18, 22, 24, 29, 30, 37, 40.
+- Average tool calls: 4.025.
+- Average latency: 28.641 seconds.
+- Prompt/candidate/total tokens: 1098236/5431/1103667.
+- Estimated Gemini cost: $1.12539100 total; $0.02813478 per case (input $1.0/M, output $5.0/M).
 
-Run from `backend/` with `python scripts/run_eval.py`. The harness uses a 60-second per-intent timeout and defaults to a 3.5-second delay between intents; configure the delay with `EVAL_PACING_DELAY_SECONDS` or `--pacing-delay`.
+Run from `backend/` with `python scripts/run_eval.py`. The harness uses a 60-second per-intent timeout and defaults to a 6-second delay between intents; configure the delay with `EVAL_PACING_DELAY_SECONDS` or `--pacing-delay`.
 - Full per-intent diagnostics: `backend/evals/latest_report.json`.
 
 ## AI usage log
 
-No AI calls have been made by the application yet.
+The evaluation runner records Gemini prompt, candidate, and total token usage
+when returned by the API. Its USD estimate uses configurable conservative
+input/output rates (`EVAL_INPUT_USD_PER_1M` and `EVAL_OUTPUT_USD_PER_1M`, or
+`--input-usd-per-million` / `--output-usd-per-million`); defaults are $1 and $5
+per million tokens respectively and are assumptions, not a billing statement.
+Only successful API responses that include usage metadata are costed, so
+rate-limited requests without usage metadata may be omitted.
+
+### Connect an external MCP client
+
+Start the backend and obtain an access token from signup/login or
+`POST /api/eval/token`. Configure the client for **Streamable HTTP** at
+`http://127.0.0.1:8000/mcp/` and send the HTTP header
+`Authorization: Bearer <JWT_ACCESS_TOKEN>`.
+
+- **Claude Desktop / Claude clients:** Add a remote Streamable HTTP MCP server
+  using that URL and configure the bearer token as an Authorization header in
+  the client’s server authentication settings.
+- **Cursor:** Add the server as an HTTP MCP server in Cursor’s MCP settings (or
+  `.cursor/mcp.json` where supported), using the same URL and Authorization
+  header.
+- **MCP Inspector:** Select Streamable HTTP, connect to the URL, and provide the
+  Authorization bearer header in the Inspector connection settings.
+
+Tokens identify the active Twiggy user. Never put a real production token in a
+shared repository or commit it to client configuration.
 

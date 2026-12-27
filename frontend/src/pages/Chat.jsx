@@ -1,13 +1,55 @@
-import { Bot, Send, Sparkles } from 'lucide-react'
-import { useState } from 'react'
+import { Bot, Mic, Send, Sparkles, Volume2, VolumeX } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
 import { useLocation } from 'react-router-dom'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import Button from '../components/common/Button'
 import Card from '../components/common/Card'
 import { chatService } from '../services/chatService'
+import { orderService } from '../services/orderService'
 import { useCart } from '../context/useCart'
 import { useToast } from '../context/useToast'
+
+function LiveOrderProgress({ initialOrder }) {
+  const [order, setOrder] = useState(initialOrder)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    if (!order?.id || ['DELIVERED', 'CANCELLED'].includes(order.status)) {
+      return undefined
+    }
+    const controller = new AbortController()
+    orderService.events(order.id, {
+      signal: controller.signal,
+      onUpdate: (event) => {
+        if (event.order) setOrder((current) => ({ ...current, ...event.order }))
+      },
+    }).catch((requestError) => {
+      if (requestError.name !== 'AbortError') setError(requestError.message)
+    })
+    return () => controller.abort()
+  }, [order?.id, order?.status])
+
+  return (
+    <div className="mt-2 rounded-xl bg-sage/60 p-3 text-xs">
+      <p className="font-bold">Live order status: {order.status?.replaceAll('_', ' ')}</p>
+      {order.eta_minutes != null && <p className="mt-1">Estimated delivery: about {order.eta_minutes} minutes</p>}
+      {order.status_history?.length > 0 && (
+        <details className="mt-2">
+          <summary className="cursor-pointer font-semibold">Stage history</summary>
+          <ul className="mt-1 space-y-1">
+            {order.status_history.map((entry, index) => (
+              <li key={`${entry.changed_at}-${index}`}>
+                {entry.status.replaceAll('_', ' ')} · {new Date(entry.changed_at).toLocaleString()}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+      {error && <p className="mt-1 text-[#718078]">Live updates unavailable; check Orders for current status.</p>}
+    </div>
+  )
+}
 
 export default function Chat() {
   const location = useLocation()
@@ -20,11 +62,58 @@ export default function Chat() {
   const [input, setInput] = useState(
     location.state?.trackOrderId
       ? `Track order with order id ${location.state.trackOrderId}`
-      : '',
+      : location.state?.suggestion || '',
   )
   const [busy, setBusy] = useState(false)
+  const [voiceActive, setVoiceActive] = useState(false)
+  const [speechEnabled, setSpeechEnabled] = useState(false)
+  const voiceAvailable =
+    typeof window !== 'undefined' &&
+    Boolean(window.SpeechRecognition || window.webkitSpeechRecognition)
+  const recognitionRef = useRef(null)
+  const assistantTextRef = useRef('')
   const { refreshCart } = useCart()
   const showToast = useToast()
+
+  useEffect(() => {
+    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition
+    if (!Recognition) return undefined
+    const recognition = new Recognition()
+    recognition.lang = 'en-IN'
+    recognition.interimResults = false
+    recognition.onresult = (event) => {
+      const transcript = event.results?.[0]?.[0]?.transcript
+      if (transcript) setInput((current) => `${current}${current ? ' ' : ''}${transcript}`)
+    }
+    recognition.onerror = (event) => {
+      setVoiceActive(false)
+      if (event.error !== 'aborted' && event.error !== 'no-speech') {
+        showToast('Voice input is unavailable. You can still type your request.', 'error')
+      }
+    }
+    recognition.onend = () => setVoiceActive(false)
+    recognitionRef.current = recognition
+    return () => {
+      recognition.abort()
+      window.speechSynthesis?.cancel()
+    }
+  }, [showToast])
+
+  const toggleVoice = () => {
+    const recognition = recognitionRef.current
+    if (!recognition) return
+    if (voiceActive) {
+      recognition.stop()
+      setVoiceActive(false)
+      return
+    }
+    try {
+      recognition.start()
+      setVoiceActive(true)
+    } catch {
+      showToast('Voice input could not start. Please try again.', 'error')
+    }
+  }
 
   const send = async (event) => {
     event.preventDefault()
@@ -33,6 +122,7 @@ export default function Chat() {
     setMessages((items) => [...items, { role: 'user', content: message }])
     setInput('')
     setBusy(true)
+    assistantTextRef.current = ''
     let cartRefreshRequested = false
     try {
       setMessages((items) => [
@@ -44,6 +134,7 @@ export default function Chat() {
         message,
       }, {
         onText: (text) => {
+          assistantTextRef.current += text
           setMessages((items) => {
             const next = [...items]
             const last = next[next.length - 1]
@@ -78,6 +169,12 @@ export default function Chat() {
             return next
           })
           cartRefreshRequested = Boolean(data.cart || data.order)
+          if (speechEnabled && assistantTextRef.current) {
+            window.speechSynthesis?.cancel()
+            const utterance = new SpeechSynthesisUtterance(assistantTextRef.current)
+            utterance.lang = 'en-IN'
+            window.speechSynthesis?.speak(utterance)
+          }
           if (data.cart_action) {
             if (data.cart?.error) {
               showToast(data.cart.error, 'error')
@@ -85,7 +182,7 @@ export default function Chat() {
               const actionMessages = {
                 add_to_cart: 'Items added to your cart.',
                 update_cart_item: 'Cart quantity updated.',
-                remove_from_cart: 'Item removed from your cart.',
+                remove_cart_item: 'Item removed from your cart.',
                 clear_cart: 'Your cart is clear.',
               }
               showToast(actionMessages[data.cart_action] || 'Cart updated.')
@@ -157,19 +254,28 @@ export default function Chat() {
                   <p>{message.content}</p>
                 )}
                 {message.activities?.length > 0 && (
-                  <div className="mt-3 space-y-1 rounded-2xl bg-white/80 p-3 text-xs text-[#53635b]">
-                    {message.activities.map((activity) => (
-                      <p key={activity.id} className="flex items-center gap-2">
-                        <span aria-hidden="true">
-                          {activity.status === 'running' ? '◌' : activity.status === 'failed' ? '!' : '✓'}
-                        </span>
-                        <span>{activity.tool}</span>
-                        <span className="ml-auto text-[#718078]">
-                          {activity.status === 'running' ? 'In progress' : activity.status === 'failed' ? 'Needs attention' : 'Done'}
-                        </span>
-                      </p>
-                    ))}
-                  </div>
+                  <details className="mt-3 rounded-2xl bg-white/80 p-3 text-xs text-[#53635b]">
+                    <summary className="cursor-pointer font-semibold">
+                      Tool activity ({message.activities.length})
+                    </summary>
+                    <div className="mt-2 space-y-2">
+                      {message.activities.map((activity) => (
+                        <div key={activity.id} className="border-t border-[#e7ece8] pt-2">
+                          <p className="flex items-center gap-2">
+                            <span aria-hidden="true">
+                              {activity.status === 'running' ? '◌' : activity.status === 'failed' ? '!' : '✓'}
+                            </span>
+                            <span className="font-semibold">{activity.tool}</span>
+                            <span className="ml-auto text-[#718078]">
+                              {activity.status === 'running' ? 'In progress' : activity.status === 'failed' ? 'Needs attention' : 'Done'}
+                            </span>
+                          </p>
+                          {activity.arguments && <pre className="mt-1 overflow-x-auto whitespace-pre-wrap text-[10px]">{JSON.stringify(activity.arguments, null, 2)}</pre>}
+                          {activity.result && <pre className="mt-1 overflow-x-auto whitespace-pre-wrap text-[10px]">{JSON.stringify(activity.result, null, 2)}</pre>}
+                        </div>
+                      ))}
+                    </div>
+                  </details>
                 )}
                 {message.preview && (
                   <div className="mt-3 rounded-2xl bg-white/80 p-3 text-xs text-ink">
@@ -185,9 +291,9 @@ export default function Chat() {
                       </div>
                     ))}
                     {!message.preview.restaurants?.length && message.preview.restaurant && <p className="mt-1">{message.preview.restaurant.name}</p>}
-                    {message.preview.budget_confirmation_required && (
+                    {message.preview.requires_high_value_confirmation && (
                       <p className="mt-2 rounded-xl bg-orange/10 p-2 font-semibold">
-                        This total exceeds ₹{message.preview.budget_confirmation_threshold || 2000}. A separate budget acknowledgment is required before order approval.
+                        {message.preview.high_value_warning || 'This total exceeds the high-value threshold or your saved budget. A separate acknowledgment is required before order approval.'}
                       </p>
                     )}
                     {message.confirmationRequired && <p className="mt-2 font-bold text-orange">Review this exact preview before approving placement.</p>}
@@ -210,6 +316,7 @@ export default function Chat() {
                     >
                       Track this order
                     </button>
+                    <LiveOrderProgress initialOrder={message.order} />
                   </div>
                 )}
                 {message.orders?.orders?.length > 0 && (
@@ -242,8 +349,21 @@ export default function Chat() {
           {busy && <p className="text-sm text-[#718078]">Twiggy Genie is thinking...</p>}
         </div>
         <form data-chat-form onSubmit={send} className="border-t border-[#e7ece8] p-4">
-          <div className="flex gap-3 rounded-3xl border border-[#d9e1dc] bg-white p-2">
+          <div className="flex gap-2 rounded-3xl border border-[#d9e1dc] bg-white p-2">
             <input value={input} onChange={(event) => setInput(event.target.value)} placeholder="Ask about restaurants, menus, or your cart..." className="min-w-0 flex-1 px-3 text-sm outline-none" />
+            {voiceAvailable && (
+              <Button type="button" className={`h-11 w-11 px-0 ${voiceActive ? 'bg-orange' : ''}`} onClick={toggleVoice} aria-label={voiceActive ? 'Stop voice input' : 'Start voice input'}>
+                <Mic className="h-4 w-4" />
+              </Button>
+            )}
+            {typeof window !== 'undefined' && window.speechSynthesis && (
+              <Button type="button" className="h-11 w-11 px-0" onClick={() => {
+                setSpeechEnabled((enabled) => !enabled)
+                if (speechEnabled) window.speechSynthesis.cancel()
+              }} aria-label={speechEnabled ? 'Disable spoken replies' : 'Enable spoken replies'}>
+                {speechEnabled ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
+              </Button>
+            )}
             <Button type="submit" className="h-11 w-11 px-0" disabled={busy} aria-label="Send message"><Send className="h-4 w-4" /></Button>
           </div>
         </form>

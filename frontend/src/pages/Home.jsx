@@ -1,17 +1,58 @@
 import { Search, SlidersHorizontal } from 'lucide-react'
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import ErrorState from '../components/common/ErrorState'
 import LoadingState from '../components/common/LoadingState'
 import RestaurantCard from '../components/restaurant/RestaurantCard'
+import { useAuth } from '../context/useAuth'
+import { orderService } from '../services/orderService'
 import { restaurantService } from '../services/restaurantService'
 import { useAsync } from '../hooks/useAsync'
 
 const PAGE_SIZE = 24
 
 export default function Home() {
+  const navigate = useNavigate()
+  const { user } = useAuth()
   const [filters, setFilters] = useState({ search: '', city: '', cuisine: '', vegetarian: false })
   const [query, setQuery] = useState({})
   const [page, setPage] = useState(1)
+  const [usualResult, setUsualResult] = useState(null)
+  const usual =
+    user && usualResult?.userId === user.id ? usualResult.summary : null
+  const [mealPeriod] = useState(() => {
+    const hour = Number(
+      new Intl.DateTimeFormat('en-IN', {
+        hour: '2-digit',
+        hourCycle: 'h23',
+        timeZone: 'Asia/Kolkata',
+      }).format(new Date()),
+    )
+    if (hour >= 5 && hour < 11) return 'breakfast'
+    if (hour >= 11 && hour < 16) return 'lunch'
+    if (hour >= 16 && hour < 19) return 'evening snacks'
+    if (hour >= 19 && hour < 23) return 'dinner'
+    return 'late-night'
+  })
+  useEffect(() => {
+    if (!user) return undefined
+    let active = true
+    orderService.usual()
+      .then(({ data: summary }) => {
+        if (active) {
+          setUsualResult({
+            userId: user.id,
+            summary: summary?.has_history ? summary : null,
+          })
+        }
+      })
+      .catch(() => {
+        if (active) setUsualResult({ userId: user.id, summary: null })
+      })
+    return () => {
+      active = false
+    }
+  }, [user])
   const loadRestaurants = useCallback(
     () => restaurantService.list({ ...query, page, page_size: PAGE_SIZE }),
     [page, query],
@@ -45,7 +86,7 @@ export default function Home() {
         <form onSubmit={submit} className="mt-8 grid gap-3 rounded-3xl bg-white p-3 md:grid-cols-[1fr_180px_180px_auto]">
           <label className="flex items-center gap-3 px-3">
             <Search className="h-5 w-5 text-[#829189]" />
-            <input value={filters.search} onChange={(event) => setFilters({ ...filters, search: event.target.value })} placeholder="Restaurant name" className="w-full border-0 bg-transparent py-2 text-sm text-ink outline-none" />
+            <input value={filters.search} onChange={(event) => setFilters({ ...filters, search: event.target.value })} placeholder="Restaurant or dish" className="w-full border-0 bg-transparent py-2 text-sm text-ink outline-none" />
           </label>
           <input value={filters.city} onChange={(event) => setFilters({ ...filters, city: event.target.value })} placeholder="City" className="rounded-2xl border border-[#e1e7e3] px-4 py-3 text-sm text-ink outline-none" />
           <input value={filters.cuisine} onChange={(event) => setFilters({ ...filters, cuisine: event.target.value })} placeholder="Cuisine" className="rounded-2xl border border-[#e1e7e3] px-4 py-3 text-sm text-ink outline-none" />
@@ -57,6 +98,25 @@ export default function Home() {
           <input type="checkbox" checked={filters.vegetarian} onChange={(event) => setFilters({ ...filters, vegetarian: event.target.checked })} className="h-4 w-4 accent-orange" />
           Vegetarian options only
         </label>
+      </section>
+
+      <section className="mt-5 flex flex-wrap gap-3">
+        <button
+          type="button"
+          onClick={() => navigate('/chat', { state: { suggestion: `Suggest a profile-compatible ${mealPeriod} for me.` } })}
+          className="rounded-full border border-[#d9e1dc] bg-white px-4 py-2 text-sm font-semibold text-forest"
+        >
+          Suggest a {mealPeriod} meal
+        </button>
+        {usual && (
+          <button
+            type="button"
+            onClick={() => navigate('/chat', { state: { suggestion: `Can you help me order my usual from ${usual.restaurant_name}?` } })}
+            className="rounded-full border border-[#d9e1dc] bg-white px-4 py-2 text-sm font-semibold text-forest"
+          >
+            Your usual: {usual.dish_name} · {usual.restaurant_name}
+          </button>
+        )}
       </section>
 
       <section className="mt-10">

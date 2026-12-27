@@ -74,6 +74,46 @@ BEGIN
         ALTER TABLE checkout_confirmations
             ADD COLUMN high_value_acknowledged_at TIMESTAMPTZ;
     END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM information_schema.tables
+        WHERE table_schema = current_schema()
+          AND table_name = 'users'
+    ) THEN
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS lat DOUBLE PRECISION;
+        ALTER TABLE users ADD COLUMN IF NOT EXISTS lng DOUBLE PRECISION;
+        UPDATE users
+        SET
+            lat = CASE lower(city)
+                WHEN 'bengaluru' THEN 12.9716
+                WHEN 'mumbai' THEN 19.0760
+                WHEN 'delhi' THEN 28.6139
+                WHEN 'chennai' THEN 13.0827
+                WHEN 'hyderabad' THEN 17.3850
+                WHEN 'pune' THEN 18.5204
+                ELSE lat
+            END,
+            lng = CASE lower(city)
+                WHEN 'bengaluru' THEN 77.5946
+                WHEN 'mumbai' THEN 72.8777
+                WHEN 'delhi' THEN 77.2090
+                WHEN 'chennai' THEN 80.2707
+                WHEN 'hyderabad' THEN 78.4867
+                WHEN 'pune' THEN 73.8567
+                ELSE lng
+            END
+        WHERE lat IS NULL OR lng IS NULL;
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM information_schema.tables
+        WHERE table_schema = current_schema()
+          AND table_name = 'orders'
+    ) THEN
+        ALTER TABLE orders ADD COLUMN IF NOT EXISTS eta_minutes INTEGER;
+    END IF;
 END
 $migration$;
 """
@@ -100,6 +140,48 @@ def ensure_schema_compatibility() -> None:
             if not any(column[1] == "is_available" for column in columns):
                 connection.exec_driver_sql(
                     "ALTER TABLE dishes ADD COLUMN is_available BOOLEAN NOT NULL DEFAULT 1"
+                )
+        users_table = connection.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='users'"
+        ).first()
+        if users_table is not None:
+            user_columns = connection.exec_driver_sql("PRAGMA table_info(users)").all()
+            if not any(column[1] == "lat" for column in user_columns):
+                connection.exec_driver_sql("ALTER TABLE users ADD COLUMN lat FLOAT")
+            if not any(column[1] == "lng" for column in user_columns):
+                connection.exec_driver_sql("ALTER TABLE users ADD COLUMN lng FLOAT")
+            connection.exec_driver_sql(
+                """
+                UPDATE users
+                SET lat = CASE lower(city)
+                    WHEN 'bengaluru' THEN 12.9716
+                    WHEN 'mumbai' THEN 19.0760
+                    WHEN 'delhi' THEN 28.6139
+                    WHEN 'chennai' THEN 13.0827
+                    WHEN 'hyderabad' THEN 17.3850
+                    WHEN 'pune' THEN 18.5204
+                    ELSE lat
+                END,
+                lng = CASE lower(city)
+                    WHEN 'bengaluru' THEN 77.5946
+                    WHEN 'mumbai' THEN 72.8777
+                    WHEN 'delhi' THEN 77.2090
+                    WHEN 'chennai' THEN 80.2707
+                    WHEN 'hyderabad' THEN 78.4867
+                    WHEN 'pune' THEN 73.8567
+                    ELSE lng
+                END
+                WHERE lat IS NULL OR lng IS NULL
+                """
+            )
+        orders_table = connection.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='orders'"
+        ).first()
+        if orders_table is not None:
+            order_columns = connection.exec_driver_sql("PRAGMA table_info(orders)").all()
+            if not any(column[1] == "eta_minutes" for column in order_columns):
+                connection.exec_driver_sql(
+                    "ALTER TABLE orders ADD COLUMN eta_minutes INTEGER"
                 )
         cart_table = connection.exec_driver_sql(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='carts'"

@@ -67,6 +67,22 @@ export const chatService = {
             if (event === 'text') handlers.onText?.(parsed.text || '')
             if (event === 'meta') handlers.onMeta?.(parsed)
             if (event === 'activity') handlers.onActivity?.(parsed)
+            if (event === 'tool_call') {
+              handlers.onActivity?.({
+                id: parsed.id,
+                tool: parsed.name,
+                status: 'running',
+                arguments: parsed.arguments,
+              })
+            }
+            if (event === 'tool_result') {
+              handlers.onActivity?.({
+                id: parsed.id,
+                tool: parsed.name,
+                status: parsed.result?.error ? 'failed' : 'done',
+                result: parsed.result,
+              })
+            }
           } catch {
             handlers.onError?.('The response stream contained invalid data.')
           }

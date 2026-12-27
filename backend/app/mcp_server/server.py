@@ -19,15 +19,40 @@ from app.database import SessionLocal
 from app.models.dish import Dish
 from app.models.restaurant import Restaurant
 from app.models.user import User
+from app.schemas.mcp import (
+    AcknowledgmentOutput,
+    CartOutput,
+    CheckoutPreviewOutput,
+    MenuOutput,
+    OrderOutput,
+    OrdersOutput,
+    RestaurantSearchOutput,
+    UsualOrdersOutput,
+)
 from app.services.commerce_service import (
     add_cart_item,
     acknowledge_high_value_confirmation,
+    advance_order_lifecycle,
     cancel_order,
+    clear_cart,
     dish_profile_conflicts,
     filter_dishes_by_diet,
+    get_usual_orders,
     place_confirmed_order,
     preview_confirmed_order,
     read_cart,
+    remove_cart_item,
+    serialize_order,
+    update_cart_item,
+)
+from app.services.content_sanitizer import (
+    sanitize_tool_payload,
+    sanitize_untrusted_text,
+)
+from app.services.delivery_service import (
+    dish_eta_minutes,
+    restaurant_accepting_orders,
+    restaurant_eta_minutes,
 )
 from app.models.order import Order
 
@@ -100,7 +125,44 @@ def _authenticated_user(db):
 
 def _tool_error(error: Exception) -> ToolError:
     detail = getattr(error, "detail", str(error))
-    return ToolError(str(detail))
+    return ToolError(sanitize_untrusted_text(str(detail)))
+
+
+def _cart_output(cart) -> CartOutput:
+    return CartOutput.model_validate(
+        sanitize_tool_payload(
+            {
+                "cart_id": cart.id,
+                "restaurant_id": cart.restaurant_id,
+                "subtotal": cart.subtotal,
+                "items": [
+                    {
+                        "dish_id": item.dish_id,
+                        "dish_name": item.dish_name,
+                        "restaurant_id": item.restaurant_id,
+                        "quantity": item.quantity,
+                        "unit_price": item.unit_price,
+                        "subtotal": item.subtotal,
+                    }
+                    for item in cart.items
+                ],
+            }
+        )
+    )
+
+
+def _order_output(db, order) -> OrderOutput:
+    advance_order_lifecycle(db, order)
+    db.commit()
+    payload = serialize_order(db, order)
+    payload.pop("user_id", None)
+    restaurant = db.get(Restaurant, order.restaurant_id)
+    payload["restaurant"] = {
+        "id": restaurant.id if restaurant else order.restaurant_id,
+        "name": restaurant.name if restaurant else None,
+        "is_open": restaurant.is_open if restaurant else None,
+    }
+    return OrderOutput.model_validate(sanitize_tool_payload(payload))
 
 
 @mcp.tool(
@@ -115,9 +177,10 @@ def search_restaurants(
     min_rating: Annotated[float | None, Field(ge=0, le=5)] = None,
     min_price: Annotated[int | None, Field(ge=1)] = None,
     max_price: Annotated[int | None, Field(ge=1)] = None,
+    max_eta: Annotated[int | None, Field(ge=0)] = None,
     page: Annotated[int, Field(ge=1)] = 1,
     page_size: Annotated[int, Field(ge=1, le=100)] = 20,
-) -> dict:
+) -> RestaurantSearchOutput:
     with SessionLocal() as db:
         user = _authenticated_user(db)
         query = select(Restaurant)
@@ -144,6 +207,7 @@ def search_restaurants(
         if vegetarian:
             veg_dishes = select(Dish.id).where(
                 Dish.restaurant_id == Restaurant.id,
+                Dish.is_available.is_(True),
                 Dish.veg_type.in_(["veg", "jain", "eggetarian"]),
             )
             query = query.where(veg_dishes.exists())
@@ -152,29 +216,26 @@ def search_restaurants(
         if max_price is not None:
             query = query.where(Restaurant.price_band <= max_price)
 
-        total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
-        restaurants = list(
-            db.scalars(
-                query.order_by(Restaurant.name, Restaurant.id)
-                .offset((page - 1) * page_size)
-                .limit(page_size)
-            )
-        )
-        matching_dishes: dict[str, list[dict]] = {}
-        if search:
-            search_pattern = f"%{search.strip()}%"
-            for restaurant in restaurants:
+        restaurants = list(db.scalars(query.order_by(Restaurant.name, Restaurant.id)))
+        matching_pattern = f"%{search.strip()}%" if search else None
+        items = []
+        for restaurant in restaurants:
+            eta = restaurant_eta_minutes(db, restaurant, user)
+            if max_eta is not None and (eta is None or eta > max_eta):
+                continue
+            matching_dishes = []
+            if matching_pattern is not None:
                 dishes = db.scalars(
                     select(Dish)
                     .where(
                         Dish.restaurant_id == restaurant.id,
                         Dish.is_available.is_(True),
-                        Dish.name.ilike(search_pattern),
+                        Dish.name.ilike(matching_pattern),
                     )
                     .order_by(Dish.name, Dish.id)
                     .limit(5)
                 )
-                matching_dishes[restaurant.id] = [
+                matching_dishes = [
                     {
                         "id": dish.id,
                         "name": dish.name,
@@ -183,34 +244,35 @@ def search_restaurants(
                         "jain_friendly": dish.jain_friendly,
                         "allergens": dish.allergens,
                         "prep_minutes": dish.prep_minutes,
+                        "eta_minutes": dish_eta_minutes(dish, restaurant, user),
                         "profile_compatible": not dish_profile_conflicts(dish, user),
                     }
                     for dish in dishes
                 ]
-        return {
-            "items": [
+            items.append(
                 {
                     "id": restaurant.id,
                     "name": restaurant.name,
+                    "description": restaurant.description,
                     "city": restaurant.city,
                     "cuisine": restaurant.cuisine,
                     "rating": restaurant.rating,
                     "price_band": restaurant.price_band,
                     "is_open": restaurant.is_open,
+                    "accepting_orders": restaurant_accepting_orders(restaurant),
                     "open_hours": restaurant.open_hours,
-                    **(
-                        {"matching_dishes": matching_dishes[restaurant.id]}
-                        if search
-                        else {}
-                    ),
+                    "eta_minutes": eta,
+                    "matching_dishes": matching_dishes,
                 }
-                for restaurant in restaurants
-            ],
+            )
+        total = len(items)
+        return RestaurantSearchOutput.model_validate(sanitize_tool_payload({
+            "items": items[(page - 1) * page_size : page * page_size],
             "page": page,
             "page_size": page_size,
             "total": total,
             "pages": math.ceil(total / page_size) if total else 0,
-        }
+        }))
 
 
 @mcp.tool(
@@ -224,7 +286,7 @@ def get_menu(
     dietary_classification: Literal["veg", "nonveg", "jain", "eggetarian"] | None = None,
     page: Annotated[int, Field(ge=1)] = 1,
     page_size: Annotated[int, Field(ge=1, le=100)] = 20,
-) -> dict:
+) -> MenuOutput:
     with SessionLocal() as db:
         user = _authenticated_user(db)
         restaurant = db.get(Restaurant, restaurant_id)
@@ -239,7 +301,7 @@ def get_menu(
             category_value = category.strip().casefold()
             if category_value in {"veg", "nonveg", "jain", "eggetarian"}:
                 query = filter_dishes_by_diet(
-                    query, category_value, nonveg_all=False
+                    query, category_value
                 )
             else:
                 query = query.where(Dish.name.ilike(f"%{category.strip()}%"))
@@ -254,11 +316,14 @@ def get_menu(
                 .limit(page_size)
             )
         )
-        return {
+        return MenuOutput.model_validate(sanitize_tool_payload({
             "restaurant": {
                 "id": restaurant.id,
                 "name": restaurant.name,
+                "description": restaurant.description,
                 "is_open": restaurant.is_open,
+                "accepting_orders": restaurant_accepting_orders(restaurant),
+                "eta_minutes": restaurant_eta_minutes(db, restaurant, user),
             },
             "items": [
                 {
@@ -272,6 +337,7 @@ def get_menu(
                     "spice_level": dish.spice_level,
                     "rating": dish.rating,
                     "prep_minutes": dish.prep_minutes,
+                    "eta_minutes": dish_eta_minutes(dish, restaurant, user),
                     "profile_compatible": not dish_profile_conflicts(dish, user),
                     "profile_conflicts": dish_profile_conflicts(dish, user),
                 }
@@ -281,7 +347,7 @@ def get_menu(
             "page_size": page_size,
             "total": total,
             "pages": math.ceil(total / page_size) if total else 0,
-        }
+        }))
 
 
 @mcp.tool(
@@ -291,72 +357,89 @@ def get_menu(
 def add_to_cart(
     dish_id: Annotated[str, Field(min_length=1, max_length=16)],
     quantity: Annotated[int, Field(gt=0)],
-) -> dict:
+) -> CartOutput:
     with SessionLocal() as db:
         user = _authenticated_user(db)
         try:
             cart = add_cart_item(db, user, dish_id, quantity)
         except Exception as error:
             raise _tool_error(error) from None
-        return {
-            "cart_id": cart.id,
-            "restaurant_id": cart.restaurant_id,
-            "subtotal": cart.subtotal,
-            "items": [
-                {
-                    "dish_id": item.dish_id,
-                    "dish_name": item.dish_name,
-                    "restaurant_id": item.restaurant_id,
-                    "quantity": item.quantity,
-                    "unit_price": item.unit_price,
-                    "subtotal": item.subtotal,
-                }
-                for item in cart.items
-            ],
-        }
+        return _cart_output(cart)
+
+
+@mcp.tool(
+    name="update_cart_item",
+    description="Set a cart dish's quantity by dish ID after revalidating availability, store hours, diet, and allergens.",
+)
+def update_cart_item_tool(
+    dish_id: Annotated[str, Field(min_length=1, max_length=16)],
+    quantity: Annotated[int, Field(gt=0)],
+) -> CartOutput:
+    with SessionLocal() as db:
+        user = _authenticated_user(db)
+        try:
+            cart = update_cart_item(db, user, dish_id, quantity)
+        except Exception as error:
+            raise _tool_error(error) from None
+        return _cart_output(cart)
+
+
+@mcp.tool(
+    name="remove_cart_item",
+    description="Remove a dish from the authenticated user's cart by dish ID.",
+)
+def remove_cart_item_tool(
+    dish_id: Annotated[str, Field(min_length=1, max_length=16)],
+) -> CartOutput:
+    with SessionLocal() as db:
+        user = _authenticated_user(db)
+        try:
+            cart = remove_cart_item(db, user, dish_id)
+        except Exception as error:
+            raise _tool_error(error) from None
+        return _cart_output(cart)
+
+
+@mcp.tool(
+    name="clear_cart",
+    description="Remove all items from the authenticated user's cart.",
+)
+def clear_cart_tool() -> CartOutput:
+    with SessionLocal() as db:
+        user = _authenticated_user(db)
+        try:
+            cart = clear_cart(db, user)
+        except Exception as error:
+            raise _tool_error(error) from None
+        return _cart_output(cart)
 
 
 @mcp.tool(
     name="view_cart",
     description="View only the authenticated user's cart.",
 )
-def view_cart() -> dict:
+def view_cart() -> CartOutput:
     with SessionLocal() as db:
         user = _authenticated_user(db)
         try:
             cart = read_cart(db, user)
         except Exception as error:
             raise _tool_error(error) from None
-        return {
-            "cart_id": cart.id,
-            "restaurant_id": cart.restaurant_id,
-            "subtotal": cart.subtotal,
-            "items": [
-                {
-                    "dish_id": item.dish_id,
-                    "dish_name": item.dish_name,
-                    "restaurant_id": item.restaurant_id,
-                    "quantity": item.quantity,
-                    "unit_price": item.unit_price,
-                    "subtotal": item.subtotal,
-                }
-                for item in cart.items
-            ],
-        }
+        return _cart_output(cart)
 
 
 @mcp.tool(
     name="preview_order",
     description="Create a persisted, expiring checkout confirmation preview, including any required high-value warning. This never creates or clears an order.",
 )
-def preview_order() -> dict:
+def preview_order() -> CheckoutPreviewOutput:
     with SessionLocal() as db:
         user = _authenticated_user(db)
         try:
             preview, confirmation_id = preview_confirmed_order(db, user)
         except Exception as error:
             raise _tool_error(error) from None
-        return {
+        return CheckoutPreviewOutput.model_validate(sanitize_tool_payload({
             "confirmation_id": confirmation_id,
             "restaurant": {
                 "id": preview.restaurant_id,
@@ -376,11 +459,12 @@ def preview_order() -> dict:
             "item_subtotal": preview.item_subtotal,
             "delivery_fee": preview.delivery_fee,
             "final_total": preview.final_total,
+            "eta_minutes": preview.eta_minutes,
             "requires_high_value_confirmation": (
                 preview.requires_high_value_confirmation
             ),
             "high_value_warning": preview.high_value_warning,
-        }
+        }))
 
 
 @mcp.tool(
@@ -390,7 +474,7 @@ def preview_order() -> dict:
 def acknowledge_high_value_order(
     confirmation_id: Annotated[str, Field(min_length=1, max_length=128)],
     acknowledged: bool,
-) -> dict:
+) -> AcknowledgmentOutput:
     with SessionLocal() as db:
         user = _authenticated_user(db)
         try:
@@ -399,13 +483,13 @@ def acknowledge_high_value_order(
             )
         except Exception as error:
             raise _tool_error(error) from None
-        return {
-            "acknowledged": confirmation.high_value_acknowledged_at is not None,
-            "message": (
+        return AcknowledgmentOutput(
+            acknowledged=confirmation.high_value_acknowledged_at is not None,
+            message=(
                 "Acknowledgment recorded. The user must separately confirm the "
                 "order before it can be placed."
             ),
-        }
+        )
 
 
 @mcp.tool(
@@ -415,45 +499,21 @@ def acknowledge_high_value_order(
 def place_order(
     confirmation_id: Annotated[str, Field(min_length=1, max_length=128)],
     confirmed: bool = False,
-) -> dict:
+) -> OrderOutput:
     with SessionLocal() as db:
         user = _authenticated_user(db)
         try:
             order = place_confirmed_order(db, user, confirmation_id, confirmed)
         except Exception as error:
             raise _tool_error(error) from None
-        restaurant = db.get(Restaurant, order.restaurant_id)
-        return {
-            "id": order.id,
-            "status": order.status,
-            "restaurant": {
-                "id": restaurant.id if restaurant else order.restaurant_id,
-                "name": restaurant.name if restaurant else None,
-            },
-            "delivery_address": order.delivery_address,
-            "items": [
-                {
-                    "dish_id": item.dish_id,
-                    "dish_name": item.dish_name,
-                    "quantity": item.quantity,
-                    "unit_price": item.unit_price,
-                    "subtotal": item.subtotal,
-                }
-                for item in order.items
-            ],
-            "item_subtotal": order.item_subtotal,
-            "delivery_fee": order.delivery_fee,
-            "final_total": order.final_total,
-            "created_at": order.created_at.isoformat(),
-            "updated_at": order.updated_at.isoformat(),
-        }
+        return _order_output(db, order)
 
 
 @mcp.tool(
     name="list_orders",
     description="List all orders owned by the authenticated user with full order IDs and useful status/details.",
 )
-def list_orders() -> dict:
+def list_orders() -> OrdersOutput:
     with SessionLocal() as db:
         user = _authenticated_user(db)
         orders = list(
@@ -463,43 +523,17 @@ def list_orders() -> dict:
                 .order_by(Order.created_at.desc())
             )
         )
-        result = []
-        for order in orders:
-            restaurant = db.get(Restaurant, order.restaurant_id)
-            result.append(
-                {
-                    "id": order.id,
-                    "status": order.status,
-                    "restaurant": {
-                        "id": restaurant.id if restaurant else order.restaurant_id,
-                        "name": restaurant.name if restaurant else None,
-                    },
-                    "delivery_address": order.delivery_address,
-                    "items": [
-                        {
-                            "dish_id": item.dish_id,
-                            "dish_name": item.dish_name,
-                            "quantity": item.quantity,
-                            "unit_price": item.unit_price,
-                            "subtotal": item.subtotal,
-                        }
-                        for item in order.items
-                    ],
-                    "item_subtotal": order.item_subtotal,
-                    "delivery_fee": order.delivery_fee,
-                    "final_total": order.final_total,
-                    "created_at": order.created_at.isoformat(),
-                    "updated_at": order.updated_at.isoformat(),
-                }
-            )
-        return {"orders": result, "total": len(result)}
+        result = [_order_output(db, order) for order in orders]
+        return OrdersOutput(orders=result, total=len(result))
 
 
 @mcp.tool(
     name="track_order",
     description="Retrieve an order only if it belongs to the authenticated user.",
 )
-def track_order(order_id: Annotated[str, Field(min_length=1, max_length=36)]) -> dict:
+def track_order(
+    order_id: Annotated[str, Field(min_length=1, max_length=36)],
+) -> OrderOutput:
     with SessionLocal() as db:
         user = _authenticated_user(db)
         order = db.scalar(
@@ -507,39 +541,16 @@ def track_order(order_id: Annotated[str, Field(min_length=1, max_length=36)]) ->
         )
         if order is None:
             raise ToolError("Order not found")
-        restaurant = db.get(Restaurant, order.restaurant_id)
-        return {
-            "id": order.id,
-            "status": order.status,
-            "restaurant": {
-                "id": restaurant.id if restaurant else order.restaurant_id,
-                "name": restaurant.name if restaurant else None,
-                "is_open": restaurant.is_open if restaurant else None,
-            },
-            "delivery_address": order.delivery_address,
-            "items": [
-                {
-                    "dish_id": item.dish_id,
-                    "dish_name": item.dish_name,
-                    "quantity": item.quantity,
-                    "unit_price": item.unit_price,
-                    "subtotal": item.subtotal,
-                }
-                for item in order.items
-            ],
-            "item_subtotal": order.item_subtotal,
-            "delivery_fee": order.delivery_fee,
-            "final_total": order.final_total,
-            "created_at": order.created_at.isoformat(),
-            "updated_at": order.updated_at.isoformat(),
-        }
+        return _order_output(db, order)
 
 
 @mcp.tool(
     name="cancel_order",
     description="Cancel an eligible order owned by the authenticated user.",
 )
-def cancel_order_tool(order_id: Annotated[str, Field(min_length=1, max_length=36)]) -> dict:
+def cancel_order_tool(
+    order_id: Annotated[str, Field(min_length=1, max_length=36)],
+) -> OrderOutput:
     with SessionLocal() as db:
         user = _authenticated_user(db)
         order = db.scalar(
@@ -551,19 +562,21 @@ def cancel_order_tool(order_id: Annotated[str, Field(min_length=1, max_length=36
             cancelled = cancel_order(db, order)
         except Exception as error:
             raise _tool_error(error) from None
-        restaurant = db.get(Restaurant, cancelled.restaurant_id)
-        return {
-            "id": cancelled.id,
-            "status": cancelled.status,
-            "restaurant": {
-                "id": restaurant.id if restaurant else cancelled.restaurant_id,
-                "name": restaurant.name if restaurant else None,
-            },
-            "item_subtotal": cancelled.item_subtotal,
-            "delivery_fee": cancelled.delivery_fee,
-            "final_total": cancelled.final_total,
-            "updated_at": cancelled.updated_at.isoformat(),
-        }
+        return _order_output(db, cancelled)
+
+
+@mcp.tool(
+    name="get_usual_orders",
+    description="Summarize the authenticated user's most frequent placed or delivered order as a personalized usual.",
+)
+def get_usual_orders_tool() -> UsualOrdersOutput:
+    with SessionLocal() as db:
+        user = _authenticated_user(db)
+        try:
+            summary = get_usual_orders(db, user)
+        except Exception as error:
+            raise _tool_error(error) from None
+        return UsualOrdersOutput.model_validate(sanitize_tool_payload(summary))
 
 
 def create_mcp_asgi_app():

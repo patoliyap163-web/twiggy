@@ -16,7 +16,7 @@ function formatRemaining(seconds) {
 export default function OrderTrackingCard({ initialOrder }) {
   const navigate = useNavigate()
   const [order, setOrder] = useState(initialOrder)
-  const [remaining, setRemaining] = useState(initialOrder.eta_remaining_seconds || 0)
+  const [remaining, setRemaining] = useState((initialOrder.eta_remaining_minutes || 0) * 60)
   const [copied, setCopied] = useState(false)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -37,8 +37,8 @@ export default function OrderTrackingCard({ initialOrder }) {
       inFlight.current = true
       try {
         const { data } = await orderService.status(order.id)
-        setOrder(data)
-        setRemaining(data.eta_remaining_seconds || 0)
+        setOrder((current) => ({ ...current, ...data, id: data.id || current.id }))
+        setRemaining((data.eta_remaining_minutes || 0) * 60)
         setError('')
       } catch (requestError) {
         setError(requestError.response?.data?.detail || 'Unable to refresh order tracking.')
@@ -50,12 +50,31 @@ export default function OrderTrackingCard({ initialOrder }) {
     return () => window.clearInterval(timer)
   }, [order.id, order.status])
 
+  useEffect(() => {
+    if (order.status === 'DELIVERED' || order.status === 'CANCELLED') return undefined
+    const controller = new AbortController()
+    orderService.events(order.id, {
+      signal: controller.signal,
+      onUpdate: (event) => {
+        const incoming = event.order
+        if (!incoming) return
+        setOrder((current) => ({ ...current, ...incoming, id: incoming.id || current.id }))
+        setRemaining((incoming.eta_remaining_minutes || 0) * 60)
+      },
+    }).catch((requestError) => {
+      if (requestError.name !== 'AbortError') {
+        setError(requestError.message || 'Live order tracking disconnected.')
+      }
+    })
+    return () => controller.abort()
+  }, [order.id, order.status])
+
   const cancel = async () => {
     setBusy(true)
     setError('')
     try {
       const { data } = await orderService.cancel(order.id)
-      setOrder(data)
+      setOrder((current) => ({ ...current, ...data, id: data.id || current.id }))
     } catch (requestError) {
       setError(requestError.response?.data?.detail || 'Unable to cancel this order.')
     } finally {
@@ -111,11 +130,11 @@ export default function OrderTrackingCard({ initialOrder }) {
             <p className="mt-1 text-xs text-[#53635b]">
               {order.status === 'DELIVERED'
                 ? 'Delivered.'
-                : order.estimated_delivery_at
-                  ? `Estimated delivery ${new Date(order.estimated_delivery_at).toLocaleTimeString()} · about ${formatRemaining(remaining)} remaining`
+                : order.eta_minutes != null
+                    ? `Estimated delivery in about ${formatRemaining(remaining)}`
                   : 'Delivery estimate unavailable.'}
             </p>
-            <p className="mt-1 text-[10px] text-[#718078]">Simulated tracking · refreshes from persisted server status</p>
+            <p className="mt-1 text-[10px] text-[#718078]">Simulated tracking · live status events with polling fallback</p>
           </div>
         </div>
       )}

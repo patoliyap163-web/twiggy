@@ -43,6 +43,7 @@ async def chat(
     response = await service.process(payload.message, payload.conversation_id)
     if eval_trace:
         response.tool_trace = service.tool_trace
+        response.usage_metadata = gemini.usage_snapshot()
     return response
 
 
@@ -77,8 +78,9 @@ async def chat_stream(
             event_type = event.pop("type", "meta")
             if eval_trace and event_type == "meta":
                 event["tool_trace"] = service.tool_trace
+                event["usage_metadata"] = gemini.usage_snapshot()
             yield f"event: {event_type}\n"
-            yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+            yield f"data: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
         yield "event: done\ndata: {}\n\n"
 
     return StreamingResponse(

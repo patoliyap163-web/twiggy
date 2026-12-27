@@ -18,6 +18,8 @@ class RestaurantRead(BaseModel):
     open_hours: str
     is_open: bool
     price_band: int
+    eta_minutes: int | None = None
+    accepting_orders: bool = False
 
 
 class PaginatedRestaurants(BaseModel):
@@ -43,6 +45,7 @@ class DishRead(BaseModel):
     prep_minutes: int
     rating: float
     is_available: bool
+    eta_minutes: int | None = None
 
 
 class PaginatedDishes(BaseModel):
@@ -109,6 +112,7 @@ class CheckoutPreview(BaseModel):
     item_subtotal: int
     delivery_fee: int = 0
     final_total: int
+    eta_minutes: int | None = None
     requires_high_value_confirmation: bool = False
     high_value_warning: str | None = None
 
@@ -124,6 +128,14 @@ class OrderItemRead(BaseModel):
     subtotal: float
 
 
+class OrderStatusHistoryRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    status: str
+    changed_at: datetime
+
+
 class OrderRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -137,7 +149,10 @@ class OrderRead(BaseModel):
     delivery_address: str
     created_at: datetime
     updated_at: datetime
+    eta_minutes: int | None = None
+    eta_remaining_minutes: int | None = None
     items: list[OrderItemRead]
+    status_history: list[OrderStatusHistoryRead] = Field(default_factory=list)
 
 
 class StatusTransition(BaseModel):

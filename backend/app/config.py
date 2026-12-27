@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     jwt_algorithm: str = "HS256"
     app_env: str = "development"
     confirmation_expiry_seconds: int = 900
+    store_simulated_time: str = "13:00"
     gemini_model: str = "gemini-3.5-flash-lite"
     mcp_url: str = "http://127.0.0.1:8000/mcp"
     checkout_confirmation_encryption_key: str = ""

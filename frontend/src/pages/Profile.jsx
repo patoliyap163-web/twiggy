@@ -13,6 +13,7 @@ export default function Profile() {
     city: user?.city || '',
     diet: user?.diet || 'veg',
     budget: user?.default_budget || 500,
+    allergens: (user?.allergens || []).join(', '),
   })
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
@@ -25,7 +26,14 @@ export default function Profile() {
     setMessage('')
     setError('')
     try {
-      await authService.updateProfile({ ...form, budget: Number(form.budget) })
+      await authService.updateProfile({
+        ...form,
+        budget: Number(form.budget),
+        allergens: form.allergens
+          .split(',')
+          .map((allergen) => allergen.trim())
+          .filter(Boolean),
+      })
       await refreshUser()
       setMessage('Profile updated.')
     } catch (requestError) {
@@ -54,6 +62,7 @@ export default function Profile() {
             </select>
           </label>
           <Input id="profile-budget" label="Default budget" type="number" min="1" value={form.budget} onChange={(event) => setForm({ ...form, budget: event.target.value })} />
+          <Input id="profile-allergens" label="Allergens (comma-separated)" className="sm:col-span-2" value={form.allergens} onChange={(event) => setForm({ ...form, allergens: event.target.value })} placeholder="e.g. peanuts, soy" />
           {message && <p className="rounded-2xl bg-sage px-4 py-3 text-sm text-forest sm:col-span-2">{message}</p>}
           {error && <p className="rounded-2xl bg-red-50 px-4 py-3 text-sm text-red-700 sm:col-span-2">{error}</p>}
           <Button type="submit" className="sm:col-span-2" disabled={busy}>{busy ? 'Saving...' : 'Save profile'}</Button>

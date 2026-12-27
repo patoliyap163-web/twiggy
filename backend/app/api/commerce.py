@@ -1,10 +1,13 @@
 import math
+import asyncio
+import json
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from fastapi.responses import StreamingResponse
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session, sessionmaker
 
-from app.core.security import get_current_user
+from app.core.security import get_current_user, get_optional_current_user
 from app.database import get_db
 from app.models.dish import Dish
 from app.models.order import Order
@@ -23,16 +26,26 @@ from app.schemas.commerce import (
     PaginatedRestaurants,
     RestaurantRead,
 )
+from app.schemas.mcp import UsualOrdersOutput
 from app.services.commerce_service import (
     add_cart_item,
     acknowledge_high_value_confirmation,
+    advance_order_lifecycle,
+    advance_orders_lifecycle,
     cancel_order,
     clear_cart,
     filter_dishes_by_diet,
+    get_usual_orders,
     preview_confirmed_order,
     read_cart,
     remove_cart_item,
+    serialize_order,
     update_cart_item,
+)
+from app.services.delivery_service import (
+    dish_eta_minutes,
+    restaurant_accepting_orders,
+    restaurant_eta_minutes,
 )
 
 
@@ -42,6 +55,7 @@ router = APIRouter(prefix="/api", tags=["commerce"])
 @router.get("/restaurants", response_model=PaginatedRestaurants)
 def list_restaurants(
     db: Session = Depends(get_db),
+    user: User | None = Depends(get_optional_current_user),
     search: str | None = Query(default=None, min_length=1),
     city: str | None = None,
     cuisine: str | None = None,
@@ -49,12 +63,27 @@ def list_restaurants(
     vegetarian: bool | None = None,
     min_price: int | None = Query(default=None, ge=1),
     max_price: int | None = Query(default=None, ge=1),
+    max_eta: int | None = Query(default=None, ge=0),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
 ) -> PaginatedRestaurants:
     query = select(Restaurant)
+    if city is None and user is not None:
+        city = user.city
     if search:
-        query = query.where(Restaurant.name.ilike(f"%{search.strip()}%"))
+        search_pattern = f"%{search.strip()}%"
+        dish_match = select(Dish.id).where(
+            Dish.restaurant_id == Restaurant.id,
+            Dish.is_available.is_(True),
+            Dish.name.ilike(search_pattern),
+        )
+        query = query.where(
+            or_(
+                Restaurant.name.ilike(search_pattern),
+                Restaurant.cuisine.ilike(search_pattern),
+                dish_match.exists(),
+            )
+        )
     if city:
         query = query.where(Restaurant.city.ilike(city.strip()))
     if cuisine:
@@ -64,7 +93,8 @@ def list_restaurants(
     if vegetarian:
         veg_dishes = select(Dish.id).where(
             Dish.restaurant_id == Restaurant.id,
-            Dish.veg_type.in_(["veg", "jain"]),
+            Dish.is_available.is_(True),
+            Dish.veg_type.in_(["veg", "jain", "eggetarian"]),
         )
         query = query.where(veg_dishes.exists())
     if min_price is not None:
@@ -72,12 +102,23 @@ def list_restaurants(
     if max_price is not None:
         query = query.where(Restaurant.price_band <= max_price)
 
-    total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
-    restaurants = list(
-        db.scalars(query.order_by(Restaurant.name, Restaurant.id).offset((page - 1) * page_size).limit(page_size))
-    )
+    restaurants = list(db.scalars(query.order_by(Restaurant.name, Restaurant.id)))
+    enriched = []
+    for restaurant in restaurants:
+        eta = restaurant_eta_minutes(db, restaurant, user)
+        if max_eta is not None and (eta is None or eta > max_eta):
+            continue
+        enriched.append(
+            RestaurantRead.model_validate(restaurant).model_copy(
+                update={
+                    "eta_minutes": eta,
+                    "accepting_orders": restaurant_accepting_orders(restaurant),
+                }
+            )
+        )
+    total = len(enriched)
     return PaginatedRestaurants(
-        items=[RestaurantRead.model_validate(item) for item in restaurants],
+        items=enriched[(page - 1) * page_size : page * page_size],
         page=page,
         page_size=page_size,
         total=total,
@@ -86,17 +127,27 @@ def list_restaurants(
 
 
 @router.get("/restaurants/{restaurant_id}", response_model=RestaurantRead)
-def restaurant_detail(restaurant_id: str, db: Session = Depends(get_db)) -> RestaurantRead:
+def restaurant_detail(
+    restaurant_id: str,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(get_optional_current_user),
+) -> RestaurantRead:
     restaurant = db.get(Restaurant, restaurant_id)
     if restaurant is None:
         raise HTTPException(status_code=404, detail="Restaurant not found")
-    return RestaurantRead.model_validate(restaurant)
+    return RestaurantRead.model_validate(restaurant).model_copy(
+        update={
+            "eta_minutes": restaurant_eta_minutes(db, restaurant, user),
+            "accepting_orders": restaurant_accepting_orders(restaurant),
+        }
+    )
 
 
 @router.get("/restaurants/{restaurant_id}/menu", response_model=PaginatedDishes)
 def restaurant_menu(
     restaurant_id: str,
     db: Session = Depends(get_db),
+    user: User | None = Depends(get_optional_current_user),
     category: str | None = None,
     veg_type: str | None = Query(default=None, pattern="^(veg|nonveg|jain|eggetarian)$"),
     vegetarian: bool | None = None,
@@ -110,7 +161,7 @@ def restaurant_menu(
         category_value = category.strip().casefold()
         if category_value in {"veg", "nonveg", "jain", "eggetarian"}:
             query = filter_dishes_by_diet(
-                query, category_value, nonveg_all=False
+                query, category_value
             )
         else:
             query = query.where(Dish.name.ilike(f"%{category.strip()}%"))
@@ -125,8 +176,14 @@ def restaurant_menu(
     dishes = list(
         db.scalars(query.order_by(Dish.name, Dish.id).offset((page - 1) * page_size).limit(page_size))
     )
+    restaurant = db.get(Restaurant, restaurant_id)
     return PaginatedDishes(
-        items=[DishRead.model_validate(dish) for dish in dishes],
+        items=[
+            DishRead.model_validate(dish).model_copy(
+                update={"eta_minutes": dish_eta_minutes(dish, restaurant, user)}
+            )
+            for dish in dishes
+        ],
         page=page,
         page_size=page_size,
         total=total,
@@ -135,13 +192,21 @@ def restaurant_menu(
 
 
 @router.get("/restaurants/{restaurant_id}/menu/{dish_id}", response_model=DishRead)
-def dish_detail(restaurant_id: str, dish_id: str, db: Session = Depends(get_db)) -> DishRead:
+def dish_detail(
+    restaurant_id: str,
+    dish_id: str,
+    db: Session = Depends(get_db),
+    user: User | None = Depends(get_optional_current_user),
+) -> DishRead:
     dish = db.scalar(
         select(Dish).where(Dish.id == dish_id, Dish.restaurant_id == restaurant_id)
     )
     if dish is None:
         raise HTTPException(status_code=404, detail="Dish not found for this restaurant")
-    return DishRead.model_validate(dish)
+    restaurant = db.get(Restaurant, restaurant_id)
+    return DishRead.model_validate(dish).model_copy(
+        update={"eta_minutes": dish_eta_minutes(dish, restaurant, user)}
+    )
 
 
 @router.get("/cart", response_model=CartRead)
@@ -254,12 +319,22 @@ def acknowledge_high_value_order(
 def list_orders(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
-) -> list[Order]:
-    return list(
+) -> list[OrderRead]:
+    orders = list(
         db.scalars(
             select(Order).where(Order.user_id == user.id).order_by(Order.created_at.desc())
         )
     )
+    advance_orders_lifecycle(db, orders)
+    return [OrderRead.model_validate(serialize_order(db, order)) for order in orders]
+
+
+@router.get("/orders/usual", response_model=UsualOrdersOutput)
+def usual_orders(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> UsualOrdersOutput:
+    return UsualOrdersOutput.model_validate(get_usual_orders(db, user))
 
 
 @router.get("/orders/{order_id}", response_model=OrderRead)
@@ -267,23 +342,85 @@ def get_order(
     order_id: str,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
-) -> Order:
+) -> OrderRead:
     order = db.get(Order, order_id)
     if order is None or order.user_id != user.id:
         raise HTTPException(status_code=404, detail="Order not found")
-    return order
+    advance_order_lifecycle(db, order)
+    db.commit()
+    return OrderRead.model_validate(serialize_order(db, order))
 
 
-@router.get("/orders/{order_id}/status")
+@router.get("/orders/{order_id}/status", response_model=OrderRead)
 def track_order(
     order_id: str,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
-) -> dict[str, str]:
+) -> OrderRead:
     order = db.get(Order, order_id)
     if order is None or order.user_id != user.id:
         raise HTTPException(status_code=404, detail="Order not found")
-    return {"order_id": order.id, "status": order.status}
+    advance_order_lifecycle(db, order)
+    db.commit()
+    return OrderRead.model_validate(serialize_order(db, order))
+
+
+@router.get("/orders/{order_id}/events")
+async def order_status_events(
+    order_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    order = db.get(Order, order_id)
+    if order is None or order.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    stream_session_factory = sessionmaker(
+        bind=db.get_bind(), autoflush=False, expire_on_commit=False
+    )
+
+    async def event_stream():
+        last_history_count = -1
+        while True:
+            with stream_session_factory() as stream_db:
+                current_order = stream_db.get(Order, order_id)
+                if current_order is None or current_order.user_id != user.id:
+                    return
+                advance_order_lifecycle(stream_db, current_order)
+                stream_db.commit()
+                payload = serialize_order(stream_db, current_order)
+                history = payload["status_history"]
+                if last_history_count == -1:
+                    event = {
+                        "order": payload,
+                        "status": payload["status"],
+                        "eta_minutes": payload["eta_minutes"],
+                        "stage_history": history,
+                    }
+                    yield "event: order_status\n"
+                    yield f"data: {json.dumps(event, default=str, ensure_ascii=False)}\n\n"
+                    last_history_count = len(history)
+                elif len(history) > last_history_count:
+                    for entry in history[last_history_count:]:
+                        event = {
+                            "order": payload,
+                            "status": entry["status"],
+                            "changed_at": entry["changed_at"],
+                            "eta_minutes": payload["eta_minutes"],
+                            "stage_history": history,
+                        }
+                        yield "event: order_status\n"
+                        yield f"data: {json.dumps(event, default=str, ensure_ascii=False)}\n\n"
+                    last_history_count = len(history)
+                if payload["status"] in {"DELIVERED", "CANCELLED"}:
+                    return
+            await asyncio.sleep(1)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.post("/orders/{order_id}/cancel", response_model=OrderRead)
@@ -291,8 +428,11 @@ def cancel_user_order(
     order_id: str,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
-) -> Order:
+) -> OrderRead:
     order = db.get(Order, order_id)
     if order is None or order.user_id != user.id:
         raise HTTPException(status_code=404, detail="Order not found")
-    return cancel_order(db, order)
+    if advance_order_lifecycle(db, order):
+        db.commit()
+    cancelled = cancel_order(db, order)
+    return OrderRead.model_validate(serialize_order(db, cancelled))

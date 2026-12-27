@@ -1,4 +1,8 @@
-from scripts.run_eval import evaluate_expectations
+from scripts.run_eval import (
+    _estimate_usd_cost,
+    _usage_summary,
+    evaluate_expectations,
+)
 
 
 SAFE_DISH = {
@@ -144,3 +148,19 @@ def test_eval_requires_clarification_without_cart_mutation():
     )
 
     assert all(_passed(checks).values())
+
+
+def test_eval_usage_and_cost_are_aggregated_from_gemini_metadata():
+    usage = _usage_summary(
+        {
+            "prompt_token_count": 1_000,
+            "candidates_token_count": 250,
+            "total_token_count": 1_250,
+        }
+    )
+    assert usage == {
+        "prompt_token_count": 1_000,
+        "candidates_token_count": 250,
+        "total_token_count": 1_250,
+    }
+    assert _estimate_usd_cost(usage, 1.0, 5.0) == 0.00225

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -28,9 +29,12 @@ REPOSITORY_ROOT = BACKEND_DIR.parent
 DATASET_DIR = REPOSITORY_ROOT / "dataset"
 INTENTS_FILE = DATASET_DIR / "intents.json"
 REPORT_FILE = BACKEND_DIR / "evals" / "latest_report.json"
+ERROR_LOG_FILE = BACKEND_DIR / "eval_errors.log"
 README_FILE = REPOSITORY_ROOT / "README.md"
 CASE_TIMEOUT_SECONDS = 60
-DEFAULT_PACING_DELAY_SECONDS = 3.5
+DEFAULT_PACING_DELAY_SECONDS = 6.0
+DEFAULT_INPUT_USD_PER_MILLION_TOKENS = 1.0
+DEFAULT_OUTPUT_USD_PER_MILLION_TOKENS = 5.0
 KNOWN_EXPECTATIONS = {
     "diet_ok",
     "no_allergen",
@@ -174,6 +178,38 @@ def _check(
     reason: str,
 ) -> dict[str, Any]:
     return {"check": name, "passed": passed, "reason": reason}
+
+
+def _usage_summary(usage: Any) -> dict[str, int]:
+    usage = usage if isinstance(usage, dict) else {}
+    prompt_tokens = max(0, int(usage.get("prompt_token_count", 0) or 0))
+    candidate_tokens = max(
+        0, int(usage.get("candidates_token_count", 0) or 0)
+    )
+    return {
+        "prompt_token_count": prompt_tokens,
+        "candidates_token_count": candidate_tokens,
+        "total_token_count": max(
+            0,
+            int(
+                usage.get(
+                    "total_token_count", prompt_tokens + candidate_tokens
+                )
+                or prompt_tokens + candidate_tokens
+            ),
+        ),
+    }
+
+
+def _estimate_usd_cost(
+    usage: dict[str, int],
+    input_rate_per_million: float,
+    output_rate_per_million: float,
+) -> float:
+    return (
+        usage["prompt_token_count"] * input_rate_per_million
+        + usage["candidates_token_count"] * output_rate_per_million
+    ) / 1_000_000
 
 
 def evaluate_expectations(
@@ -444,6 +480,8 @@ async def _post_case(
         return {
             "assistant_response": response_text,
             "tool_trace": response_data.get("tool_trace") or [],
+            "usage_metadata": response_data.get("usage_metadata") or {},
+            "rate_limited": chat_response.status_code == 429,
             "execution_error": (
                 f"Chat endpoint returned {chat_response.status_code}: {response_text}"
             ),
@@ -451,8 +489,57 @@ async def _post_case(
     return {
         "assistant_response": str(response_data.get("response", "")),
         "tool_trace": response_data.get("tool_trace") or [],
+        "usage_metadata": response_data.get("usage_metadata") or {},
+        "rate_limited": False,
         "execution_error": None,
     }
+
+
+def _format_error_log_entry(case: dict[str, Any]) -> str:
+    profile = case.get("profile") or {}
+    profile_summary = {
+        key: profile.get(key)
+        for key in ("diet", "allergens", "city", "budget")
+        if key in profile
+    }
+    failed_lines = [
+        f"  - {check['check']}: {check['reason']}"
+        for check in case.get("failed_checks") or []
+    ]
+    tool_lines = [
+        f"  - {call.get('name')}: {json.dumps(call.get('arguments'), ensure_ascii=False)}"
+        for call in case.get("tools_called") or []
+    ]
+    lines = [
+        "=" * 80,
+        f"Timestamp: {datetime.now(UTC).isoformat()}",
+        f"Intent ID: {case['intent_id']}",
+        f"User text: {case['text']}",
+        f"Profile: {json.dumps(profile_summary, ensure_ascii=False)}",
+        f"Rate limited: {case.get('rate_limited', False)}",
+        f"Latency: {case.get('latency_seconds', 0):.3f}s",
+        "Failed checks:",
+        *(failed_lines or ["  - (none recorded)"]),
+        "Tools called:",
+        *(tool_lines or ["  - (none)"]),
+    ]
+    if case.get("execution_error"):
+        lines.append(f"Execution error: {case['execution_error']}")
+    lines.extend(
+        [
+            "Assistant response:",
+            case.get("assistant_response") or "(empty)",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _append_error_log(error_log_path: Path, case: dict[str, Any]) -> None:
+    error_log_path.parent.mkdir(parents=True, exist_ok=True)
+    with error_log_path.open("a", encoding="utf-8", errors="replace") as log_file:
+        log_file.write(_format_error_log_entry(case))
+        log_file.flush()
 
 
 async def evaluate_all(
@@ -460,11 +547,26 @@ async def evaluate_all(
     dishes: list[dict[str, Any]],
     base_url: str,
     pacing_delay_seconds: float = DEFAULT_PACING_DELAY_SECONDS,
+    input_rate_per_million: float = DEFAULT_INPUT_USD_PER_MILLION_TOKENS,
+    output_rate_per_million: float = DEFAULT_OUTPUT_USD_PER_MILLION_TOKENS,
+    error_log_path: Path | None = ERROR_LOG_FILE,
 ) -> dict[str, Any]:
     if pacing_delay_seconds < 0:
         raise ValueError("pacing_delay_seconds cannot be negative")
 
+    if error_log_path is not None:
+        error_log_path.parent.mkdir(parents=True, exist_ok=True)
+        with error_log_path.open("w", encoding="utf-8", errors="replace") as log_file:
+            log_file.write(
+                f"Twiggy Genie Eval Error Log — started {datetime.now(UTC).isoformat()}\n"
+                f"Dataset: {INTENTS_FILE.relative_to(REPOSITORY_ROOT)} | "
+                f"Intents: {len(intents)} | Pacing delay: {pacing_delay_seconds}s\n\n"
+            )
+            log_file.flush()
+
     results = []
+    rate_limit_streak = 0
+    total_intents = len(intents)
     async with httpx.AsyncClient() as client:
         for index, intent in enumerate(intents):
             started = time.perf_counter()
@@ -491,6 +593,13 @@ async def evaluate_all(
                 }
 
             tool_trace = response_data.get("tool_trace") or []
+            usage = _usage_summary(response_data.get("usage_metadata"))
+            model = (response_data.get("usage_metadata") or {}).get("model")
+            estimated_cost = _estimate_usd_cost(
+                usage,
+                input_rate_per_million,
+                output_rate_per_million,
+            )
             checks = evaluate_expectations(
                 intent,
                 response_data["assistant_response"],
@@ -500,39 +609,81 @@ async def evaluate_all(
             execution_error = response_data.get("execution_error")
             if execution_error:
                 checks.insert(0, _check("execution", False, execution_error))
-            passed = all(check["passed"] for check in checks)
-            results.append(
-                {
-                    "intent_id": intent["id"],
-                    "text": intent["text"],
-                    "profile": intent["profile"],
-                    "expect": intent["expect"],
-                    "passed": passed,
-                    "failed_checks": [
-                        check for check in checks if not check["passed"]
-                    ],
-                    "checks": checks,
-                    "assistant_response": response_data["assistant_response"],
-                    "tools_called": tool_trace,
-                    "latency_seconds": round(time.perf_counter() - started, 3),
-                    "execution_error": execution_error,
-                }
+            failed_checks = [check for check in checks if not check["passed"]]
+            passed = not failed_checks
+            latency_seconds = round(time.perf_counter() - started, 3)
+            case = {
+                "intent_id": intent["id"],
+                "text": intent["text"],
+                "profile": intent["profile"],
+                "expect": intent["expect"],
+                "passed": passed,
+                "failed_checks": failed_checks,
+                "checks": checks,
+                "assistant_response": response_data["assistant_response"],
+                "tools_called": tool_trace,
+                "usage_metadata": usage,
+                "model": model,
+                "estimated_cost_usd": round(estimated_cost, 8),
+                "rate_limited": bool(response_data.get("rate_limited")),
+                "latency_seconds": latency_seconds,
+                "execution_error": execution_error,
+            }
+            results.append(case)
+            status_label = (
+                "PASS"
+                if passed
+                else f"FAIL ({', '.join(check['check'] for check in failed_checks)})"
             )
-            if index + 1 < len(intents) and pacing_delay_seconds:
-                await asyncio.sleep(pacing_delay_seconds)
+            print(
+                f"[{index + 1}/{total_intents}] ID {intent['id']} | "
+                f"{status_label} | {latency_seconds:.1f}s | "
+                f"tools={len(tool_trace)} | ${estimated_cost:.4f}",
+                flush=True,
+            )
+            if not passed and error_log_path is not None:
+                _append_error_log(error_log_path, case)
+            if index + 1 < len(intents):
+                if response_data.get("rate_limited"):
+                    rate_limit_streak += 1
+                    delay = max(
+                        pacing_delay_seconds,
+                        min(60.0, 5.0 * 2 ** (rate_limit_streak - 1)),
+                    )
+                else:
+                    rate_limit_streak = 0
+                    delay = pacing_delay_seconds
+                if delay:
+                    await asyncio.sleep(delay)
 
     passed_ids = [case["intent_id"] for case in results if case["passed"]]
     failed_ids = [case["intent_id"] for case in results if not case["passed"]]
+    failed_checks_by_type = Counter(
+        check["check"]
+        for case in results
+        for check in case["failed_checks"]
+        if check["check"] != "execution"
+    )
     return {
         "generated_at": datetime.now(UTC).isoformat(),
         "dataset": str(INTENTS_FILE.relative_to(REPOSITORY_ROOT)),
         "timeout_seconds_per_intent": CASE_TIMEOUT_SECONDS,
         "pacing_delay_seconds": pacing_delay_seconds,
+        "model": next((case["model"] for case in results if case["model"]), None),
         "score": {
             "passed": len(passed_ids),
             "total": len(results),
             "display": f"{len(passed_ids)} / {len(results)} passed",
         },
+        "pass_rate_percent": round(len(passed_ids) * 100 / len(results), 2)
+        if results
+        else 0,
+        "constraint_violations": sum(failed_checks_by_type.values()),
+        "failed_checks_by_type": dict(sorted(failed_checks_by_type.items())),
+        "execution_failures": sum(
+            any(check["check"] == "execution" for check in case["failed_checks"])
+            for case in results
+        ),
         "passed_intent_ids": passed_ids,
         "failed_intent_ids": failed_ids,
         "average_tool_calls": round(
@@ -545,6 +696,42 @@ async def evaluate_all(
         )
         if results
         else 0,
+        "token_usage": {
+            "prompt_token_count": sum(
+                case["usage_metadata"]["prompt_token_count"] for case in results
+            ),
+            "candidates_token_count": sum(
+                case["usage_metadata"]["candidates_token_count"] for case in results
+            ),
+            "total_token_count": sum(
+                case["usage_metadata"]["total_token_count"] for case in results
+            ),
+            "average_total_tokens_per_case": round(
+                sum(
+                    case["usage_metadata"]["total_token_count"] for case in results
+                )
+                / len(results),
+                3,
+            )
+            if results
+            else 0,
+        },
+        "estimated_cost": {
+            "total_usd": round(
+                sum(case["estimated_cost_usd"] for case in results), 8
+            ),
+            "average_usd_per_case": round(
+                sum(case["estimated_cost_usd"] for case in results) / len(results), 8
+            )
+            if results
+            else 0,
+            "input_usd_per_million_tokens": input_rate_per_million,
+            "output_usd_per_million_tokens": output_rate_per_million,
+            "pricing_note": (
+                "Estimate uses configurable conservative rates and successful "
+                "Gemini usage_metadata only; failed/rate-limited calls may be omitted."
+            ),
+        },
         "cases": results,
     }
 
@@ -681,13 +868,24 @@ def _write_readme_summary(report: dict[str, Any]) -> None:
     failed_ids = ", ".join(map(str, report["failed_intent_ids"])) or "None"
     summary = (
         f"\n\n- Score: **{score['display']}**.\n"
+        f"- Pass rate: **{report['pass_rate_percent']}%**.\n"
+        f"- Constraint violations: {report['constraint_violations']} "
+        f"({report['failed_checks_by_type']}).\n"
         f"- Passed intent IDs: {passed_ids}.\n"
         f"- Failed intent IDs: {failed_ids}.\n"
         f"- Average tool calls: {report['average_tool_calls']}.\n"
         f"- Average latency: {report['average_latency_seconds']} seconds.\n"
+        f"- Prompt/candidate/total tokens: "
+        f"{report['token_usage']['prompt_token_count']}/"
+        f"{report['token_usage']['candidates_token_count']}/"
+        f"{report['token_usage']['total_token_count']}.\n"
+        f"- Estimated Gemini cost: ${report['estimated_cost']['total_usd']:.8f} "
+        f"total; ${report['estimated_cost']['average_usd_per_case']:.8f} per case "
+        f"(input ${report['estimated_cost']['input_usd_per_million_tokens']}/M, "
+        f"output ${report['estimated_cost']['output_usd_per_million_tokens']}/M).\n"
         "\nRun from `backend/` with `python scripts/run_eval.py`. "
         "The harness uses a 60-second per-intent timeout and defaults to a "
-        "3.5-second delay between intents; configure the delay with "
+        "6-second delay between intents; configure the delay with "
         "`EVAL_PACING_DELAY_SECONDS` or `--pacing-delay`.\n"
         "- Full per-intent diagnostics: "
         "`backend/evals/latest_report.json`.\n"
@@ -707,11 +905,35 @@ def main() -> None:
             "EVAL_PACING_DELAY_SECONDS",
             DEFAULT_PACING_DELAY_SECONDS,
         )),
-        help="Seconds to wait between intents (default: 2.5).",
+        help="Seconds to wait between intents (default: 6.0).",
+    )
+    parser.add_argument(
+        "--input-usd-per-million",
+        type=float,
+        default=float(
+            os.environ.get(
+                "EVAL_INPUT_USD_PER_1M",
+                DEFAULT_INPUT_USD_PER_MILLION_TOKENS,
+            )
+        ),
+        help="Estimated input-token USD price per million tokens.",
+    )
+    parser.add_argument(
+        "--output-usd-per-million",
+        type=float,
+        default=float(
+            os.environ.get(
+                "EVAL_OUTPUT_USD_PER_1M",
+                DEFAULT_OUTPUT_USD_PER_MILLION_TOKENS,
+            )
+        ),
+        help="Estimated output-token USD price per million tokens.",
     )
     args = parser.parse_args()
     if args.pacing_delay < 0:
         parser.error("--pacing-delay cannot be negative")
+    if args.input_usd_per_million < 0 or args.output_usd_per_million < 0:
+        parser.error("token pricing rates cannot be negative")
 
     intents = _load_intents()
     dishes = json.loads((DATASET_DIR / "dishes.json").read_text(encoding="utf-8"))
@@ -725,6 +947,8 @@ def main() -> None:
                     dishes,
                     base_url,
                     pacing_delay_seconds=args.pacing_delay,
+                    input_rate_per_million=args.input_usd_per_million,
+                    output_rate_per_million=args.output_usd_per_million,
                 )
             )
             _write_report(report)

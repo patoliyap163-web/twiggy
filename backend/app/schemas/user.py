@@ -34,6 +34,8 @@ class UserSignup(BaseModel):
         max_length=50,
     )
     budget: Annotated[float, Field(gt=0, le=1_000_000)]
+    lat: Annotated[float, Field(ge=-90, le=90)] | None = None
+    lng: Annotated[float, Field(ge=-180, le=180)] | None = None
 
     @field_validator("name", "address", "city")
     @classmethod
@@ -52,6 +54,12 @@ class UserSignup(BaseModel):
     @classmethod
     def clean_allergens(cls, value: list[str]) -> list[str]:
         return normalize_allergens(value)
+
+    @model_validator(mode="after")
+    def validate_coordinates(self) -> Self:
+        if (self.lat is None) != (self.lng is None):
+            raise ValueError("Both latitude and longitude must be provided together")
+        return self
 
 
 class UserLogin(BaseModel):
@@ -75,6 +83,8 @@ class UserUpdate(BaseModel):
         max_length=50,
     )
     budget: Annotated[float, Field(gt=0, le=1_000_000)] | None = None
+    lat: Annotated[float, Field(ge=-90, le=90)] | None = None
+    lng: Annotated[float, Field(ge=-180, le=180)] | None = None
 
     @field_validator("name", "address", "city")
     @classmethod
@@ -102,6 +112,8 @@ class UserUpdate(BaseModel):
             raise ValueError("Profile fields cannot be set to null")
         if not self.model_fields_set:
             raise ValueError("At least one profile field must be provided")
+        if ("lat" in self.model_fields_set) != ("lng" in self.model_fields_set):
+            raise ValueError("Both latitude and longitude must be provided together")
         return self
 
 
@@ -113,6 +125,8 @@ class EvaluationTokenRequest(BaseModel):
     )
     city: Annotated[str, Field(min_length=1, max_length=100)] | None = "Bengaluru"
     budget: Annotated[int, Field(gt=0, le=1_000_000)] | None = 2000
+    lat: Annotated[float, Field(ge=-90, le=90)] | None = None
+    lng: Annotated[float, Field(ge=-180, le=180)] | None = None
 
     @field_validator("allergens")
     @classmethod
@@ -129,6 +143,12 @@ class EvaluationTokenRequest(BaseModel):
             raise ValueError("City cannot be empty")
         return clean
 
+    @model_validator(mode="after")
+    def validate_coordinates(self) -> Self:
+        if (self.lat is None) != (self.lng is None):
+            raise ValueError("Both latitude and longitude must be provided together")
+        return self
+
 
 class UserRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -138,6 +158,8 @@ class UserRead(BaseModel):
     email: str
     address: str
     city: str
+    lat: float | None = None
+    lng: float | None = None
     diet: Diet
     allergens: list[str]
     default_budget: float

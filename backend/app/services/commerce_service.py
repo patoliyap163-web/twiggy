@@ -1,6 +1,7 @@
 import hashlib
 import json
 import secrets
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 
 from fastapi import HTTPException, status
@@ -10,10 +11,16 @@ from sqlalchemy.orm import Session
 from app.models.cart import Cart, CartItem
 from app.models.dish import Dish
 from app.models.order import Order, OrderItem
+from app.models.order_status_history import OrderStatusHistory
 from app.models.restaurant import Restaurant
 from app.models.user import User
 from app.config import get_settings
 from app.models.confirmation import CheckoutConfirmation
+from app.services.delivery_service import (
+    dish_eta_minutes,
+    require_restaurant_accepting_orders,
+)
+from app.services.profile_guardrails import dish_profile_conflicts
 from app.schemas.commerce import (
     CartItemRead,
     CartRead,
@@ -30,55 +37,18 @@ LIFECYCLE = {
 }
 CANCELLABLE = {"PLACED", "ACCEPTED", "PREPARING"}
 HIGH_VALUE_THRESHOLD = 2000
+ORDER_LIFECYCLE_SECONDS = 15
+ORDER_LIFECYCLE_STAGES = (
+    "PLACED",
+    "ACCEPTED",
+    "PREPARING",
+    "OUT_FOR_DELIVERY",
+    "DELIVERED",
+)
 
 
 def conflict(detail: str) -> HTTPException:
     return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
-
-
-def dish_profile_conflicts(dish: Dish, user: User) -> list[dict[str, str]]:
-    conflicts: list[dict[str, str]] = []
-    diet = user.diet.casefold()
-    diet_conflict = (
-        (diet == "veg" and dish.veg_type.casefold() != "veg")
-        or (diet == "jain" and not dish.jain_friendly)
-        or (diet == "eggetarian" and dish.veg_type.casefold() == "nonveg")
-    )
-    if diet_conflict:
-        conflicts.append(
-            {
-                "code": "DIET_CONFLICT",
-                "message": (
-                    f"DIET_CONFLICT: {dish.name} is not compatible with your "
-                    f"saved {user.diet} diet"
-                ),
-            }
-        )
-
-    profile_allergens = {
-        allergen.strip().casefold()
-        for allergen in (user.allergens or [])
-        if allergen.strip()
-    }
-    matched_allergens = sorted(
-        {
-            allergen.strip().casefold()
-            for allergen in (dish.allergens or [])
-            if allergen.strip().casefold() in profile_allergens
-        }
-    )
-    if matched_allergens:
-        conflicts.append(
-            {
-                "code": "ALLERGEN_CONFLICT",
-                "message": (
-                    f"ALLERGEN_CONFLICT: {dish.name} contains "
-                    f"{', '.join(matched_allergens)}, which conflicts with your "
-                    "profile allergens"
-                ),
-            }
-        )
-    return conflicts
 
 
 def filter_dishes_by_diet(query, classification: str, *, nonveg_all: bool = True):
@@ -170,6 +140,7 @@ def _checkout_snapshot(
         "item_subtotal": preview.item_subtotal,
         "delivery_fee": preview.delivery_fee,
         "final_total": preview.final_total,
+        "eta_minutes": preview.eta_minutes,
         "requires_high_value_confirmation": preview.requires_high_value_confirmation,
         "high_value_warning": preview.high_value_warning,
         "items": [
@@ -229,6 +200,154 @@ def read_cart(db: Session, user: User) -> CartRead:
     return CartRead(id=cart.id, restaurant_id=restaurant_id, items=items, subtotal=subtotal)
 
 
+def _validate_cart_profile(db: Session, user: User, cart: Cart) -> None:
+    for item in cart.items:
+        dish = db.get(Dish, item.dish_id)
+        if dish is None or not dish.is_available:
+            raise conflict("Dish is unavailable")
+        conflicts = dish_profile_conflicts(dish, user)
+        if conflicts:
+            raise conflict(conflicts[0]["message"])
+
+
+def _utc_datetime(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _record_initial_order_status(db: Session, order: Order) -> bool:
+    if not order.status_history:
+        db.add(
+            OrderStatusHistory(
+                order=order,
+                status=order.status,
+                changed_at=order.created_at,
+            )
+        )
+        return True
+    return False
+
+
+def advance_order_lifecycle(
+    db: Session,
+    order: Order,
+    now: datetime | None = None,
+) -> list[str]:
+    initial_status_recorded = _record_initial_order_status(db, order)
+    if order.status in {"CANCELLED", "DELIVERED"}:
+        return [order.status] if initial_status_recorded else []
+
+    current_time = _utc_datetime(now or datetime.now(UTC))
+    created_at = _utc_datetime(order.created_at)
+    elapsed_seconds = max(0, (current_time - created_at).total_seconds())
+    target_index = min(
+        int(elapsed_seconds // ORDER_LIFECYCLE_SECONDS),
+        len(ORDER_LIFECYCLE_STAGES) - 1,
+    )
+    try:
+        current_index = ORDER_LIFECYCLE_STAGES.index(order.status)
+    except ValueError:
+        raise conflict(f"Unsupported order status {order.status}") from None
+
+    changed_statuses = [order.status] if initial_status_recorded else []
+    for stage_index in range(current_index + 1, target_index + 1):
+        next_status = ORDER_LIFECYCLE_STAGES[stage_index]
+        changed_at = created_at + timedelta(
+            seconds=ORDER_LIFECYCLE_SECONDS * stage_index
+        )
+        order.status = next_status
+        order.updated_at = changed_at
+        db.add(
+            OrderStatusHistory(
+                order=order,
+                status=next_status,
+                changed_at=changed_at,
+            )
+        )
+        changed_statuses.append(next_status)
+    if changed_statuses:
+        db.flush()
+    return changed_statuses
+
+
+def advance_orders_lifecycle(db: Session, orders: list[Order]) -> bool:
+    changed = False
+    for order in orders:
+        if advance_order_lifecycle(db, order):
+            changed = True
+    if changed:
+        db.commit()
+    return changed
+
+
+def order_eta_minutes(
+    db: Session,
+    user: User,
+    restaurant_id: str,
+    lines: list[CheckoutLine],
+) -> int | None:
+    restaurant = db.get(Restaurant, restaurant_id)
+    if restaurant is None:
+        return None
+    dish_ids = {line.dish_id for line in lines}
+    dishes = list(db.scalars(select(Dish).where(Dish.id.in_(dish_ids))))
+    estimates = [
+        eta
+        for dish in dishes
+        if (eta := dish_eta_minutes(dish, restaurant, user)) is not None
+    ]
+    return max(estimates) if estimates else None
+
+
+def serialize_order(db: Session, order: Order) -> dict:
+    advance_order_lifecycle(db, order)
+    db.flush()
+    elapsed_minutes = max(
+        0,
+        int(
+            (datetime.now(UTC) - _utc_datetime(order.created_at)).total_seconds()
+            // 60
+        ),
+    )
+    eta_remaining = (
+        max(0, order.eta_minutes - elapsed_minutes)
+        if order.eta_minutes is not None
+        else None
+    )
+    return {
+        "id": order.id,
+        "user_id": order.user_id,
+        "restaurant_id": order.restaurant_id,
+        "status": order.status,
+        "item_subtotal": order.item_subtotal,
+        "delivery_fee": order.delivery_fee,
+        "final_total": order.final_total,
+        "delivery_address": order.delivery_address,
+        "created_at": order.created_at,
+        "updated_at": order.updated_at,
+        "eta_minutes": order.eta_minutes,
+        "eta_remaining_minutes": eta_remaining,
+        "items": [
+            {
+                "id": item.id,
+                "dish_id": item.dish_id,
+                "dish_name": item.dish_name,
+                "unit_price": item.unit_price,
+                "quantity": item.quantity,
+                "subtotal": item.subtotal,
+            }
+            for item in order.items
+        ],
+        "status_history": [
+            {
+                "id": event.id,
+                "status": event.status,
+                "changed_at": event.changed_at,
+            }
+            for event in order.status_history
+        ],
+    }
+
+
 def add_cart_item(db: Session, user: User, dish_id: str, quantity: int) -> CartRead:
     if quantity <= 0:
         raise HTTPException(status_code=422, detail="Quantity must be greater than zero")
@@ -240,6 +359,7 @@ def add_cart_item(db: Session, user: User, dish_id: str, quantity: int) -> CartR
     restaurant = db.get(Restaurant, dish.restaurant_id)
     if restaurant is None:
         raise HTTPException(status_code=404, detail="Restaurant not found")
+    require_restaurant_accepting_orders(restaurant)
     profile = db.scalar(
         select(User)
         .where(User.id == user.id)
@@ -253,6 +373,7 @@ def add_cart_item(db: Session, user: User, dish_id: str, quantity: int) -> CartR
 
     cart = get_or_create_cart(db, profile)
     _lock_cart(db, cart)
+    _validate_cart_profile(db, profile, cart)
     current_restaurant, _, _ = cart_snapshot(db, cart)
     if current_restaurant is not None and current_restaurant != dish.restaurant_id:
         raise conflict("Cart already contains dishes from another restaurant")
@@ -274,8 +395,16 @@ def add_cart_item(db: Session, user: User, dish_id: str, quantity: int) -> CartR
 def update_cart_item(db: Session, user: User, item_id: str, quantity: int) -> CartRead:
     if quantity <= 0:
         raise HTTPException(status_code=422, detail="Quantity must be greater than zero")
-    cart = get_or_create_cart(db, user)
+    profile = db.scalar(
+        select(User)
+        .where(User.id == user.id)
+        .execution_options(populate_existing=True)
+    )
+    if profile is None or not profile.is_active:
+        raise HTTPException(status_code=401, detail="Authenticated user profile not found")
+    cart = get_or_create_cart(db, profile)
     _lock_cart(db, cart)
+    _validate_cart_profile(db, profile, cart)
     item = db.scalar(
         select(CartItem).where(
             CartItem.cart_id == cart.id,
@@ -287,12 +416,16 @@ def update_cart_item(db: Session, user: User, item_id: str, quantity: int) -> Ca
     dish = db.get(Dish, item.dish_id)
     if dish is None or not dish.is_available:
         raise conflict("Dish is unavailable")
+    restaurant = db.get(Restaurant, dish.restaurant_id)
+    if restaurant is None:
+        raise HTTPException(status_code=404, detail="Restaurant not found")
+    require_restaurant_accepting_orders(restaurant)
     item.quantity = quantity
     cart.version += 1
     _invalidate_cart_confirmations(db, cart)
     db.commit()
     db.refresh(cart)
-    return read_cart(db, user)
+    return read_cart(db, profile)
 
 
 def remove_cart_item(db: Session, user: User, item_id: str) -> CartRead:
@@ -336,13 +469,15 @@ def build_checkout(db: Session, user: User, delivery_address: str | None = None)
     restaurant = db.get(Restaurant, restaurant_id)
     if restaurant is None:
         raise HTTPException(status_code=404, detail="Restaurant not found")
-    if not restaurant.is_open:
-        raise conflict("Restaurant is closed and cannot accept orders")
+    require_restaurant_accepting_orders(restaurant)
 
     checkout_lines = []
     for item, dish in lines:
         if not dish.is_available:
             raise conflict(f"Dish '{dish.name}' is unavailable")
+        profile_conflicts = dish_profile_conflicts(dish, user)
+        if profile_conflicts:
+            raise conflict(profile_conflicts[0]["message"])
         checkout_lines.append(
             CheckoutLine(
                 dish_id=dish.id,
@@ -364,6 +499,7 @@ def build_checkout(db: Session, user: User, delivery_address: str | None = None)
         item_subtotal=subtotal,
         delivery_fee=0,
         final_total=subtotal,
+        eta_minutes=order_eta_minutes(db, user, restaurant.id, checkout_lines),
         requires_high_value_confirmation=_requires_high_value_confirmation(
             user, subtotal
         ),
@@ -534,9 +670,13 @@ def place_confirmed_order(
                 delivery_fee=preview.delivery_fee,
                 final_total=preview.final_total,
                 delivery_address=preview.delivery_address,
+                eta_minutes=order_eta_minutes(
+                    db, user, preview.restaurant_id, preview.items
+                ),
             )
             db.add(order)
             db.flush()
+            _record_initial_order_status(db, order)
 
             for line in preview.items:
                 db.add(
@@ -594,9 +734,11 @@ def place_order(db: Session, user: User, delivery_address: str | None = None) ->
         delivery_fee=preview.delivery_fee,
         final_total=preview.final_total,
         delivery_address=preview.delivery_address,
+        eta_minutes=order_eta_minutes(db, user, preview.restaurant_id, preview.items),
     )
     db.add(order)
     db.flush()
+    _record_initial_order_status(db, order)
     for line in preview.items:
         db.add(
             OrderItem(
@@ -629,7 +771,17 @@ def transition_order_status(db: Session, order: Order, new_status: str) -> Order
         raise conflict(
             f"Invalid transition from {order.status} to {new_status}; lifecycle stages cannot be skipped"
         )
+    _record_initial_order_status(db, order)
+    changed_at = datetime.now(UTC)
     order.status = new_status
+    order.updated_at = changed_at
+    db.add(
+        OrderStatusHistory(
+            order=order,
+            status=new_status,
+            changed_at=changed_at,
+        )
+    )
     db.commit()
     db.refresh(order)
     return order
@@ -642,7 +794,96 @@ def cancel_order(db: Session, order: Order) -> Order:
         raise conflict("Order is already cancelled")
     if order.status not in CANCELLABLE:
         raise conflict(f"Order in status {order.status} cannot be cancelled")
+    _record_initial_order_status(db, order)
+    changed_at = datetime.now(UTC)
     order.status = "CANCELLED"
+    order.updated_at = changed_at
+    db.add(
+        OrderStatusHistory(
+            order=order,
+            status="CANCELLED",
+            changed_at=changed_at,
+        )
+    )
     db.commit()
     db.refresh(order)
     return order
+
+
+def get_usual_orders(db: Session, user: User) -> dict:
+    orders = list(
+        db.scalars(
+            select(Order)
+            .where(Order.user_id == user.id)
+            .order_by(Order.created_at.desc())
+        )
+    )
+    if advance_orders_lifecycle(db, orders):
+        db.flush()
+    eligible = [
+        order for order in orders if order.status in {"PLACED", "DELIVERED"}
+    ]
+    if not eligible:
+        return {
+            "has_history": False,
+            "restaurant_id": None,
+            "restaurant_name": None,
+            "dish_id": None,
+            "dish_name": None,
+            "order_count": 0,
+            "message": "No placed or delivered orders are available for a usual yet.",
+        }
+
+    restaurant_counts = Counter(order.restaurant_id for order in eligible)
+    usual_restaurant_id = None
+    order_count = 0
+    usual_dish_id = None
+    usual_dish_name = None
+    for restaurant_id, count in restaurant_counts.most_common():
+        matching_orders = [
+            order for order in eligible if order.restaurant_id == restaurant_id
+        ]
+        dish_counts = Counter(
+            (item.dish_id, item.dish_name)
+            for order in matching_orders
+            for item in order.items
+        )
+        safe_dishes = [
+            (dish_id, dish_name, count)
+            for (dish_id, dish_name), count in dish_counts.most_common()
+            if (dish := db.get(Dish, dish_id)) is not None
+            and dish.is_available
+            and not dish_profile_conflicts(dish, user)
+        ]
+        if safe_dishes:
+            usual_restaurant_id = restaurant_id
+            order_count = count
+            usual_dish_id, usual_dish_name, _ = safe_dishes[0]
+            break
+    if usual_restaurant_id is None or usual_dish_id is None or usual_dish_name is None:
+        return {
+            "has_history": False,
+            "restaurant_id": None,
+            "restaurant_name": None,
+            "dish_id": None,
+            "dish_name": None,
+            "order_count": 0,
+            "message": (
+                "No current menu dish from the order history is compatible with "
+                "the saved diet and allergen profile."
+            ),
+        }
+    restaurant = db.get(Restaurant, usual_restaurant_id)
+    restaurant_name = restaurant.name if restaurant is not None else "your restaurant"
+    return {
+        "has_history": True,
+        "restaurant_id": usual_restaurant_id,
+        "restaurant_name": restaurant_name,
+        "dish_id": usual_dish_id,
+        "dish_name": usual_dish_name,
+        "order_count": order_count,
+        "message": (
+            f"Your usual is {usual_dish_name} from {restaurant_name}, "
+            f"based on {order_count} placed or delivered order(s)."
+        ),
+    }

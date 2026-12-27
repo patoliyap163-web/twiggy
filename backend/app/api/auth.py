@@ -20,6 +20,7 @@ from app.schemas.user import (
 from app.services.auth_service import create_evaluation_user, register_user
 from app.models.confirmation import CheckoutConfirmation
 from app.models.conversation import PendingCheckout
+from app.services.delivery_service import resolve_coordinates
 
 
 router = APIRouter(prefix="/api", tags=["authentication"])
@@ -90,7 +91,17 @@ def update_profile(
 
     for field, value in fields.items():
         setattr(user, field, value)
-    if "address" in fields:
+    if "city" in fields and "lat" not in fields and "lng" not in fields:
+        user.lat, user.lng = resolve_coordinates(user.city)
+    if set(fields) & {
+        "address",
+        "city",
+        "lat",
+        "lng",
+        "diet",
+        "allergens",
+        "default_budget",
+    }:
         db.execute(
             update(CheckoutConfirmation)
             .where(

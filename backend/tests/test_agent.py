@@ -30,6 +30,14 @@ class FakeGemini:
     async def generate(self, **_kwargs):
         return self.responses.pop(0)
 
+    async def generate_stream(self, **_kwargs):
+        response = self.responses.pop(0)
+
+        async def stream():
+            yield response
+
+        return stream()
+
 
 class FakeMCP:
     def __init__(self, tools=None, calls=None):
@@ -278,6 +286,53 @@ def test_gemini_retries_resource_exhausted_with_backoff(agent_db, monkeypatch):
     assert result == "response"
     assert attempts == 3
     assert delays == [5, 10]
+
+
+def test_streaming_emits_tool_call_and_result_events(agent_db):
+    db, user = agent_db
+    gemini = FakeGemini(
+        [
+            function_response("search_restaurants", {"search": "Dosa"}),
+            text_response("I found a restaurant."),
+        ]
+    )
+    mcp = FakeMCP(calls={"search_restaurants": {"items": [], "total": 0}})
+    service = AgentConversationService(
+        db,
+        user,
+        "agent-token",
+        gemini,
+        mcp,
+        eval_trace_enabled=True,
+    )
+
+    async def collect_events():
+        return [
+            event
+            async for event in service.process_stream("Find a dosa", None)
+        ]
+
+    events = asyncio.run(collect_events())
+    assert [event["type"] for event in events].count("tool_call") == 1
+    assert [event["type"] for event in events].count("tool_result") == 1
+    assert service.tool_trace
+
+
+def test_gemini_usage_metadata_is_captured_without_api_calls():
+    gemini = GeminiService(api_key="", model="test-model")
+    gemini._record_usage(
+        SimpleNamespace(
+            prompt_token_count=100,
+            candidates_token_count=25,
+            total_token_count=125,
+        )
+    )
+    assert gemini.usage_snapshot() == {
+        "prompt_token_count": 100,
+        "candidates_token_count": 25,
+        "total_token_count": 125,
+        "model": "test-model",
+    }
 
 
 def test_eval_trace_records_tool_result_and_redacts_confirmation_id(agent_db):

@@ -1,10 +1,14 @@
 from datetime import UTC, datetime
 from uuid import uuid4
+from typing import TYPE_CHECKING
 
 from sqlalchemy import CheckConstraint, DateTime, Float, ForeignKey, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
+
+if TYPE_CHECKING:
+    from app.models.order_status_history import OrderStatusHistory
 
 
 ORDER_STATUSES = (
@@ -55,9 +59,15 @@ class Order(Base):
         default=lambda: datetime.now(UTC),
         onupdate=lambda: datetime.now(UTC),
     )
+    eta_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     items: Mapped[list["OrderItem"]] = relationship(
         back_populates="order", cascade="all, delete-orphan"
+    )
+    status_history: Mapped[list["OrderStatusHistory"]] = relationship(
+        back_populates="order",
+        cascade="all, delete-orphan",
+        order_by="OrderStatusHistory.changed_at",
     )
 
 

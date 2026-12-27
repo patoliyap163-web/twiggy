@@ -14,6 +14,8 @@ class ChatResponse(BaseModel):
     confirmation_required: bool = False
     preview: dict | None = None
     cart: dict | None = None
+    cart_action: str | None = None
     order: dict | None = None
     orders: dict | None = None
     tool_trace: list[dict] | None = None
+    usage_metadata: dict[str, int | str] | None = None

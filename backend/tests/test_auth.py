@@ -228,6 +228,8 @@ def test_evaluation_token_defaults_optional_profile_fields(client: TestClient):
     assert profile["allergens"] == []
     assert profile["city"] == "Bengaluru"
     assert profile["default_budget"] == 2000
+    assert profile["lat"] == pytest.approx(12.9716)
+    assert profile["lng"] == pytest.approx(77.5946)
 
 
 def test_evaluation_token_authenticates_against_me(client: TestClient):
