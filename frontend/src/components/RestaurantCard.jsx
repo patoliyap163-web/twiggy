@@ -36,10 +36,10 @@ export function RestaurantCard({ restaurant }) {
               <MapPin aria-hidden="true" size={13} />
               {restaurant.city}
             </span>
-            <span>{priceBandLabel(restaurant.price_band)}</span>
+            <span className="restaurant-detail-price font-mono">{priceBandLabel(restaurant.price_band)}</span>
             {restaurant.eta_minutes != null && (
-              <span className="inline-flex items-center gap-1">
-                <Clock3 aria-hidden="true" size={13} /> {restaurant.eta_minutes} min
+              <span className="eta-pill inline-flex items-center gap-1 font-mono">
+                <Clock3 aria-hidden="true" size={13} /> ~{restaurant.eta_minutes} min
               </span>
             )}
           </div>

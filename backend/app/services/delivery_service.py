@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from datetime import datetime, time
 from zoneinfo import ZoneInfo
 
@@ -79,6 +80,30 @@ def delivery_eta_minutes(
     return dish.prep_minutes + travel_minutes
 
 
+def available_dishes_by_restaurant(
+    db: Session,
+    restaurants: Sequence[Restaurant],
+) -> dict[str, list[Dish]]:
+    restaurant_ids = [restaurant.id for restaurant in restaurants]
+    dishes_by_restaurant: dict[str, list[Dish]] = {
+        restaurant_id: [] for restaurant_id in restaurant_ids
+    }
+    if not restaurant_ids:
+        return dishes_by_restaurant
+
+    dishes = db.scalars(
+        select(Dish)
+        .where(
+            Dish.restaurant_id.in_(restaurant_ids),
+            Dish.is_available.is_(True),
+        )
+        .order_by(Dish.restaurant_id, Dish.name, Dish.id)
+    )
+    for dish in dishes:
+        dishes_by_restaurant[dish.restaurant_id].append(dish)
+    return dishes_by_restaurant
+
+
 def _resolved_origin(
     restaurant: Restaurant,
     user: User | None,
@@ -101,14 +126,18 @@ def restaurant_eta_minutes(
     user: User | None,
     *,
     origin: tuple[float, float] | None = None,
+    available_dishes: Sequence[Dish] | None = None,
 ) -> int | None:
     resolved_origin = _resolved_origin(restaurant, user, origin)
-    dishes = db.scalars(
-        select(Dish).where(
-            Dish.restaurant_id == restaurant.id,
-            Dish.is_available.is_(True),
+    if available_dishes is None:
+        dishes = db.scalars(
+            select(Dish).where(
+                Dish.restaurant_id == restaurant.id,
+                Dish.is_available.is_(True),
+            )
         )
-    )
+    else:
+        dishes = available_dishes
     estimates = [
         eta
         for dish in dishes

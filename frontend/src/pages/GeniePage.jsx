@@ -423,7 +423,7 @@ export function GeniePage() {
                       )}
                       {message.order?.id && (
                         <div className="mt-3 space-y-2">
-                          <p className="text-xs font-semibold text-ink">
+                          <p className="order-id text-xs font-semibold text-ink">
                             Order #{String(message.order.id).slice(0, 8)}
                           </p>
                           <LiveOrderProgress initialOrder={message.order} />

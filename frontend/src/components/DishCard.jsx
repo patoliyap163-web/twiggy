@@ -20,7 +20,7 @@ export function DishCard({
   const dietaryIssue = getDietaryRestrictionMessage(dish, user);
   const unavailable = !dish.is_available || Boolean(dietaryIssue) || !acceptingOrders;
   return (
-    <article className="dish-card">
+    <article className={`dish-card dish-card-${dish.veg_type || "unknown"}`}>
       <div className="dish-mark" aria-hidden="true">
         <Leaf size={18} />
       </div>
@@ -41,12 +41,12 @@ export function DishCard({
           <p className="mt-2 text-xs text-muted">Description not provided in the menu data.</p>
         )}
         {dish.allergens?.length > 0 && (
-          <p className="mt-2 text-xs text-amber-800">
+          <p className="allergen-tags mt-2 text-xs text-amber-800">
             Allergens listed: {dish.allergens.join(", ")}
           </p>
         )}
         <div className="mt-3 flex items-center gap-3">
-          <span className="font-bold text-ink">{formatMoney(dish.price)}</span>
+          <span className="price-value font-mono font-bold text-ink">{formatMoney(dish.price)}</span>
           {dish.rating != null && (
             <span className="inline-flex items-center gap-1 text-xs text-muted">
               <Star className="fill-amber-400 text-amber-400" size={12} />

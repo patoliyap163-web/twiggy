@@ -206,7 +206,7 @@ export function OrderDetailPage() {
             <div>
               <p className="eyebrow">Order details</p>
               <h1>{restaurantGroups[0].restaurant_name}</h1>
-              <p className="mt-2 text-sm text-muted">Order placed {formatDate(order.created_at)} · #{order.id.slice(0, 8)}</p>
+              <p className="mt-2 text-sm text-muted">Order placed {formatDate(order.created_at)} · <span className="order-id">#{order.id.slice(0, 8)}</span></p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <StatusBadge status={currentStatus} />

@@ -2,7 +2,7 @@ import math
 import re
 import time
 from contextlib import asynccontextmanager
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Sequence
 
 import jwt
 from pydantic import Field
@@ -51,6 +51,7 @@ from app.services.content_sanitizer import (
     sanitize_untrusted_text,
 )
 from app.services.delivery_service import (
+    available_dishes_by_restaurant,
     dish_eta_minutes,
     restaurant_accepting_orders,
     restaurant_eta_minutes,
@@ -190,6 +191,7 @@ def _top_compatible_dishes(
     max_price: int | None = None,
     min_spice_level: int | None = None,
     vegetarian: bool = False,
+    available_dishes: Sequence[Dish] | None = None,
 ) -> list[Dish]:
     search_terms = {
         token
@@ -197,12 +199,13 @@ def _top_compatible_dishes(
         if len(token) > 2
         and token not in {"and", "for", "the", "with", "please", "order"}
     }
-    available_dishes = db.scalars(
-        select(Dish).where(
-            Dish.restaurant_id == restaurant.id,
-            Dish.is_available.is_(True),
+    if available_dishes is None:
+        available_dishes = db.scalars(
+            select(Dish).where(
+                Dish.restaurant_id == restaurant.id,
+                Dish.is_available.is_(True),
+            )
         )
-    )
     compatible_dishes = [
         dish
         for dish in available_dishes
@@ -309,30 +312,50 @@ def search_restaurants(
         matching_pattern = (
             f"%{search.strip()}%" if search and not spicy_search else None
         )
+        dishes_by_restaurant = available_dishes_by_restaurant(db, restaurants)
+        matching_dishes_by_restaurant: dict[str, list[Dish]] = {}
+        if matching_pattern is not None or spicy_search:
+            matching_dish_query = select(Dish).where(
+                Dish.restaurant_id.in_([restaurant.id for restaurant in restaurants]),
+                Dish.is_available.is_(True),
+            )
+            if spicy_search:
+                matching_dish_query = matching_dish_query.where(
+                    Dish.spice_level >= min_spice_level
+                )
+            else:
+                matching_dish_query = matching_dish_query.where(
+                    Dish.name.ilike(matching_pattern)
+                )
+            if max_price is not None:
+                matching_dish_query = matching_dish_query.where(
+                    Dish.price <= max_price
+                )
+            for dish in db.scalars(
+                matching_dish_query.order_by(
+                    Dish.restaurant_id, Dish.name, Dish.id
+                )
+            ):
+                matching_dishes_by_restaurant.setdefault(
+                    dish.restaurant_id, []
+                ).append(dish)
+
         items = []
         for restaurant in restaurants:
-            eta = restaurant_eta_minutes(db, restaurant, user)
+            restaurant_dishes = dishes_by_restaurant[restaurant.id]
+            eta = restaurant_eta_minutes(
+                db,
+                restaurant,
+                user,
+                available_dishes=restaurant_dishes,
+            )
             if max_eta is not None and (eta is None or eta > max_eta):
                 continue
             accepting = restaurant_accepting_orders(restaurant)
             matching_dishes = []
             if matching_pattern is not None or spicy_search:
-                dish_query = select(Dish).where(
-                    Dish.restaurant_id == restaurant.id,
-                    Dish.is_available.is_(True),
-                )
-                if spicy_search:
-                    dish_query = dish_query.where(
-                        Dish.spice_level >= min_spice_level
-                    )
-                else:
-                    dish_query = dish_query.where(
-                        Dish.name.ilike(matching_pattern)
-                    )
-                if max_price is not None:
-                    dish_query = dish_query.where(Dish.price <= max_price)
-                for dish in db.scalars(
-                    dish_query.order_by(Dish.name, Dish.id)
+                for dish in matching_dishes_by_restaurant.get(
+                    restaurant.id, []
                 ):
                     dish_eta = dish_eta_minutes(dish, restaurant, user)
                     if max_eta is not None and (
@@ -379,6 +402,7 @@ def search_restaurants(
                         max_price=max_price,
                         min_spice_level=min_spice_level,
                         vegetarian=vegetarian is True,
+                        available_dishes=restaurant_dishes,
                     )
                 ]
             if (
@@ -423,13 +447,16 @@ def search_restaurants(
                     if cuisine_name
                 }
             )
-            fallback_candidates = db.scalars(
+            fallback_candidates = list(db.scalars(
                 select(Restaurant)
                 .where(
                     Restaurant.city.ilike(requested_city),
                     Restaurant.is_open.is_(True),
                 )
                 .order_by(Restaurant.rating.desc(), Restaurant.name, Restaurant.id)
+            ))
+            fallback_dishes_by_restaurant = available_dishes_by_restaurant(
+                db, fallback_candidates
             )
             for restaurant in fallback_candidates:
                 if not restaurant_accepting_orders(restaurant):
@@ -443,6 +470,9 @@ def search_restaurants(
                     max_price=max_price,
                     min_spice_level=min_spice_level,
                     vegetarian=vegetarian is True,
+                    available_dishes=fallback_dishes_by_restaurant[
+                        restaurant.id
+                    ],
                 )
                 if not fallback_dishes:
                     continue

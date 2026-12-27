@@ -112,7 +112,7 @@ export function RestaurantPage() {
             <span><MapPin size={15} /> {restaurant.city}</span>
             <span>{restaurant.cuisine}</span>
             <span><Clock3 size={15} /> {restaurant.open_hours}</span>
-            {restaurant.eta_minutes != null && <span><Clock3 size={15} /> {restaurant.eta_minutes} min ETA</span>}
+            {restaurant.eta_minutes != null && <span className="eta-pill"><Clock3 size={15} /> ~{restaurant.eta_minutes} min ETA</span>}
           </div>
         </div>
       </section>

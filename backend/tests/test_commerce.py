@@ -1,7 +1,7 @@
 import pytest
 from datetime import UTC, datetime, time, timedelta
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -161,6 +161,40 @@ def test_restaurant_search_filters_and_detail(commerce_client: TestClient):
     assert found.json()["items"][0]["id"] == "RTEST"
     assert found.json()["items"][0]["is_open"] is True
     assert commerce_client.get("/api/restaurants/RTEST").status_code == 200
+
+
+def test_restaurant_list_batches_eta_dishes_and_applies_pagination(
+    commerce_client: TestClient,
+):
+    engine = commerce_client.app.state.test_session.kw["bind"]
+    dish_selects = []
+
+    def record_dish_select(_conn, _cursor, statement, _parameters, _context, _many):
+        if statement.lstrip().lower().startswith("select dishes."):
+            dish_selects.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record_dish_select)
+    try:
+        response = commerce_client.get(
+            "/api/restaurants",
+            params={"page": 1, "page_size": 1},
+        )
+        assert response.status_code == 200
+        assert response.json()["total"] == 3
+        assert len(response.json()["items"]) == 1
+        assert response.json()["items"][0]["id"] == "RCLOSED"
+        assert len(dish_selects) == 1
+
+        dish_selects.clear()
+        eta_filtered = commerce_client.get(
+            "/api/restaurants",
+            params={"max_eta": 1000, "page": 1, "page_size": 1},
+        )
+        assert eta_filtered.status_code == 200
+        assert len(eta_filtered.json()["items"]) == 1
+        assert len(dish_selects) == 1
+    finally:
+        event.remove(engine, "before_cursor_execute", record_dish_select)
 
 
 def test_authenticated_restaurant_search_defaults_to_profile_city_and_eta(

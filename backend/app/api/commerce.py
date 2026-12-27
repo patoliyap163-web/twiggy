@@ -43,6 +43,7 @@ from app.services.commerce_service import (
     update_cart_item,
 )
 from app.services.delivery_service import (
+    available_dishes_by_restaurant,
     dish_eta_minutes,
     restaurant_accepting_orders,
     restaurant_eta_minutes,
@@ -102,10 +103,26 @@ def list_restaurants(
     if max_price is not None:
         query = query.where(Restaurant.price_band <= max_price)
 
-    restaurants = list(db.scalars(query.order_by(Restaurant.name, Restaurant.id)))
+    ordered_query = query.order_by(Restaurant.name, Restaurant.id)
+    if max_eta is None:
+        total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
+        restaurants = list(
+            db.scalars(
+                ordered_query.offset((page - 1) * page_size).limit(page_size)
+            )
+        )
+    else:
+        restaurants = list(db.scalars(ordered_query))
+
+    dishes_by_restaurant = available_dishes_by_restaurant(db, restaurants)
     enriched = []
     for restaurant in restaurants:
-        eta = restaurant_eta_minutes(db, restaurant, user)
+        eta = restaurant_eta_minutes(
+            db,
+            restaurant,
+            user,
+            available_dishes=dishes_by_restaurant[restaurant.id],
+        )
         if max_eta is not None and (eta is None or eta > max_eta):
             continue
         enriched.append(
@@ -116,9 +133,11 @@ def list_restaurants(
                 }
             )
         )
-    total = len(enriched)
+    if max_eta is not None:
+        total = len(enriched)
+        enriched = enriched[(page - 1) * page_size : page * page_size]
     return PaginatedRestaurants(
-        items=enriched[(page - 1) * page_size : page * page_size],
+        items=enriched,
         page=page,
         page_size=page_size,
         total=total,

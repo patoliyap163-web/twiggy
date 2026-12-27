@@ -8,7 +8,6 @@ import {
   LogOut,
   Menu,
   ShoppingBag,
-  Sparkles,
   Utensils,
   X,
 } from "lucide-react";
@@ -43,11 +42,16 @@ export function AppShell() {
   }
 
   return (
-    <div className="min-h-screen bg-[#fffdfa]">
+    <div className="app-shell min-h-screen">
       <header className="site-header">
         <div className="site-header-inner">
           <Link aria-label="Twiggy Genie home" className="brand-lockup" onClick={closeMenus} to="/">
-            <span className="brand-mark"><Sparkles aria-hidden="true" size={20} /></span>
+            <span aria-hidden="true" className="brand-mark">
+              <svg className="brand-emblem" viewBox="0 0 28 28">
+                <path d="M14 2.8c.8 4.1-3.9 5.2-3.9 9.1 0 1.7 1.1 2.7 2.5 2.7-.2-2.7 1.6-4.1 3.4-5.8 1.3 1.7 2.9 3.7 2.9 6.2a5 5 0 0 1-9.9 1.1H4.4c.5 5 4.2 8.2 9.6 8.2s9.1-3.2 9.6-8.2h-2.2c.2-.8.3-1.6.3-2.5 0-5.2-4.5-8.1-7.7-10.8Z" />
+                <path d="M5.2 19.2h17.6" />
+              </svg>
+            </span>
             <span className="brand-wordmark">twiggy<span>genie</span></span>
           </Link>
 
@@ -151,7 +155,12 @@ export function AppShell() {
       <footer className="site-footer">
         <div className="page-wrap flex flex-col gap-3 py-7 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex items-center gap-2 text-sm font-semibold text-ink">
-            <span className="brand-mark brand-mark-small"><Sparkles size={14} /></span>
+            <span aria-hidden="true" className="brand-mark brand-mark-small">
+              <svg className="brand-emblem" viewBox="0 0 28 28">
+                <path d="M14 2.8c.8 4.1-3.9 5.2-3.9 9.1 0 1.7 1.1 2.7 2.5 2.7-.2-2.7 1.6-4.1 3.4-5.8 1.3 1.7 2.9 3.7 2.9 6.2a5 5 0 0 1-9.9 1.1H4.4c.5 5 4.2 8.2 9.6 8.2s9.1-3.2 9.6-8.2h-2.2c.2-.8.3-1.6.3-2.5 0-5.2-4.5-8.1-7.7-10.8Z" />
+                <path d="M5.2 19.2h17.6" />
+              </svg>
+            </span>
             Twiggy Genie
           </div>
           <p className="text-xs text-muted">Good food, your way. Menus and availability come from local restaurants.</p>

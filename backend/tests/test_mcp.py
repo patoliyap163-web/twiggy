@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import create_engine, event, func, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -457,6 +457,74 @@ def test_search_restaurants_matches_cuisine_and_available_dish_names(
     )
     assert [item["id"] for item in cuisine_payload["items"]] == ["R001"]
     assert cuisine_payload["items"][0]["matching_dishes"] == []
+
+
+def test_mcp_restaurant_search_batches_dish_queries(mcp_client: TestClient):
+    auth = signup(mcp_client, "mcp-batched-search@example.com")
+    restaurant_ids = ["RNPLUS1", "RNPLUS2", "RNPLUS3"]
+    with mcp_client.app.state.test_session.begin() as db:
+        for index, restaurant_id in enumerate(restaurant_ids, start=1):
+            db.add(
+                Restaurant(
+                    id=restaurant_id,
+                    name=f"South Kitchen {index}",
+                    city="Bengaluru",
+                    cuisine="South Indian",
+                    description="Query-count test restaurant",
+                    lat=12.1,
+                    lng=77.1,
+                    rating=4.0,
+                    open_hours="00:00-23:59",
+                    is_open=True,
+                    price_band=2,
+                )
+            )
+            db.add(
+                Dish(
+                    id=f"DNPLUS{index}",
+                    restaurant_id=restaurant_id,
+                    name=f"Test Dish {index}",
+                    veg_type="veg",
+                    jain_friendly=True,
+                    spice_level=1,
+                    allergens=[],
+                    price=200,
+                    prep_minutes=10,
+                    rating=4.0,
+                    is_available=True,
+                )
+            )
+
+    engine = mcp_server.SessionLocal.kw["bind"]
+    dish_selects = []
+
+    def record_dish_select(_conn, _cursor, statement, _parameters, _context, _many):
+        if statement.lstrip().lower().startswith("select dishes."):
+            dish_selects.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record_dish_select)
+    try:
+        response = rpc(
+            mcp_client,
+            auth["access_token"],
+            "tools/call",
+            {
+                "name": "search_restaurants",
+                "arguments": {"city": "Bengaluru", "search": "South"},
+            },
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", record_dish_select)
+        with mcp_client.app.state.test_session.begin() as db:
+            for restaurant_id in restaurant_ids:
+                restaurant = db.get(Restaurant, restaurant_id)
+                if restaurant is not None:
+                    db.delete(restaurant)
+
+    assert response.status_code == 200
+    payload = json.loads(response.json()["result"]["content"][0]["text"])
+    assert all(restaurant_id in {item["id"] for item in payload["items"]} for restaurant_id in restaurant_ids)
+    assert len(dish_selects) == 2
 
 
 def test_zero_match_search_returns_open_fallback_restaurants_with_compatible_dishes(

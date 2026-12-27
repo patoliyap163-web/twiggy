@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowRight, Bot, ChevronDown, Search, Sparkles } from "lucide-react";
+import { ArrowDown, ArrowRight, Bot, ChevronDown, MapPin, Search, Sparkles } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 
 import { ErrorState, EmptyState } from "../components/Feedback";
@@ -259,6 +259,7 @@ export function HomePage() {
             <div className="hero-meta">
               <span><span className="hero-live-dot" /> Menus from local restaurants</span>
               <span>Built around your cravings</span>
+              <span className="hero-city-context"><MapPin aria-hidden="true" size={13} /> {restaurantCity ? `Now serving ${restaurantCity}` : "Serving your city"}</span>
             </div>
           </div>
           <div aria-hidden="true" className="hero-art">
@@ -282,10 +283,11 @@ export function HomePage() {
         </div>
       </section>
 
-      <section aria-label="Meal suggestions" className="page-wrap flex flex-wrap gap-3 pt-5">
+      <section aria-label="Meal suggestions" className="page-wrap hero-quick-actions flex flex-wrap gap-3 pt-5">
+        <p className="quick-actions-heading">Suggest a meal</p>
         {mealSuggestions.map((suggestion) => (
           <button
-            className="button-secondary"
+            className="quick-action-meal button-secondary"
             key={suggestion}
             onClick={() => navigate("/genie", {
               state: { draft: `Suggest a profile-compatible ${suggestion.toLowerCase()} option for ${mealPeriod}.` },
@@ -297,7 +299,7 @@ export function HomePage() {
         ))}
         {isAuthenticated && (
           <button
-            className="button-secondary"
+            className="quick-action-usual button-secondary"
             disabled={usualLoading || !usual}
             onClick={() => navigate("/genie", {
               state: { draft: `Help me order my usual, ${usual?.dish_name} from ${usual?.restaurant_name}.` },
