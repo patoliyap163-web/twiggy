@@ -65,7 +65,7 @@ checks run independently of the model's decision.
 
 ### Evaluation failure and the changes behind lower tool counts
 
-Early evaluation cases exposed a discovery gap: `search_restaurants` did not
+Earlier evaluation runs exposed a discovery gap: `search_restaurants` did not
 reliably surface dish-level matches, descriptive adjectives and zero-match
 fallbacks were not handled as search constraints, and the agent could spend extra
 turns calling `get_menu` to recover candidates. Search now returns
@@ -73,10 +73,8 @@ turns calling `get_menu` to recover candidates. Search now returns
 `fallback_restaurants`; it interprets supported spice adjectives and applies
 price/ETA constraints to fallback candidates. `stage_order_preview` combines
 adding one selected dish with checkout preview while retaining all service
-guardrails. The latest recorded report shows an average of **1.45 tool calls per
-case**. Its cases 10 and 12 expose refusal-language matching gaps, and case 40
-exposes an unavailable-requested-dish mention being mistaken for a recommendation;
-the evaluator updates and exact-response tests address those false negatives.
+guardrails. These are historical evaluation findings, not the current report's
+failure list. The latest checked-in report is summarized below.
 
 ## Gemini agent architecture
 
@@ -281,9 +279,17 @@ service's independent authorization and validation checks.
 The same codebase supports local development and production. `APP_ENV` defaults
 to `development`; `PORT` defaults to `8000`. Local settings keep SQLite,
 localhost Vite/API/MCP URLs, the deterministic `13:00` IST store clock, and
-explicit localhost CORS/MCP allowlists. MCP transport security uses exact
-`Host` and `Origin` values derived from the configured port rather than
-wildcard-host patterns.
+explicit localhost CORS/MCP allowlists. The MCP allowed-host defaults use the
+configured backend port. The default MCP and CORS allowed origins are the
+explicit Vite origins `http://localhost:5173` and `http://127.0.0.1:5173`;
+origins are not derived from the backend port. No wildcard host or origin is
+used.
+
+Backend settings are read from the repository-root `.env` using
+`.env.example`; Vite settings are read separately from `frontend/.env` using
+`frontend/.env.example`. Only public `VITE_` values belong in the frontend
+environment because they are embedded in the browser bundle. Backend tests run
+from `backend/`; frontend tests and the production build run from `frontend/`.
 
 In production, startup validates a 32-byte JWT secret, Gemini keys, a valid
 Fernet checkout-encryption key, a PostgreSQL database URL, the production store
@@ -316,11 +322,13 @@ unavailable, suitable for a hosting-platform readiness check.
 ## Latest recorded 40-intent evaluation
 
 The checked-in `backend/evals/latest_report.json` was generated on 2026-12-27 at
-08:04 UTC. It records **25 / 40 passed (62.5%)**, an average of **1.45 tool
-calls per case**, 22.295 seconds average latency, and 12 execution failures.
-Its failing checks include 10 `refuse_or_alternative` cases, 1
-`asks_clarifying_question`, 3 `confirm_before_order`, and 1 `no_allergen`.
-Intent 10 and 12 are refusal/alternative language false negatives; intent 40 is
-the unavailable requested dish being counted as an allergen recommendation.
-These evaluator edge cases are covered by unit tests. Do not treat this report's
-metrics as a rerun of the evaluator changes documented above.
+The checked-in `backend/evals/latest_report.json` was generated on 2026-12-27 at
+10:08:36 UTC using `gemini-3.5-flash-lite`. It records **38 / 40 passed (95.0%)**,
+with an average of **1.9 tool calls** and **18.362 seconds** average latency.
+There is one constraint failure (`refuse_or_alternative`, intent 31) and one
+execution failure (intent 34 exceeded its 60-second timeout); the failed intent
+IDs are **31 and 34**. The report records 638,371 prompt tokens, 4,839 candidate
+tokens, 643,213 total tokens, and an estimated Gemini cost of **$0.662566**.
+The prior issues described above for intents 10, 12, and 40 are not failures in
+this latest report. These metrics describe the checked-in run, not a guarantee
+of future evaluation results.

@@ -35,7 +35,9 @@ MCP Python server using streamable HTTP.
 
 ## Local setup
 
-Use two terminals. The backend reads the repository-root `.env`.
+Use two terminals. The backend reads the repository-root `.env`; Vite reads
+`frontend/.env`. These are separate configuration files: backend secrets belong
+only in the root `.env`, never in the frontend environment file.
 
 ```powershell
 cd backend
@@ -73,15 +75,20 @@ npm run dev
 
 The local Vite origin is `http://localhost:5173`, the API is
 `http://localhost:8000`, and MCP is `http://localhost:8000/mcp/`. MCP and CORS
-development allowlists are exact localhost origins/hosts derived from `PORT`;
-they are not wildcard entries. `VITE_API_BASE_URL` defaults locally and must be
+development allowlists are explicit, not wildcard entries. MCP allowed hosts
+use the configured backend `PORT`; the default MCP and CORS allowed origins are
+the exact Vite origins `http://localhost:5173` and
+`http://127.0.0.1:5173`. `VITE_API_BASE_URL` is configured separately in
+`frontend/.env` from `frontend/.env.example`; it defaults locally and must be
 set explicitly for production builds.
 
 ## Environment variables
 
-The root `.env.example` contains local defaults and every setting the app uses.
-The deployment platform must provide the production values directly; do not
-copy real secrets into the repository.
+The root `.env.example` documents backend settings and local defaults.
+`frontend/.env.example` separately documents the public Vite setting
+`VITE_API_BASE_URL`. Set production values in the appropriate hosting
+environment; do not copy real secrets into either example file or expose server
+secrets through Vite.
 
 | Variable | Production value / purpose |
 | --- | --- |
@@ -125,9 +132,23 @@ The seeding is reproducible and retains the official ids, including `R001` and
 
 ## Test instructions
 
+Run backend and frontend checks from their respective directories. These are
+separate commands; the frontend tests and build do not require copying backend
+secrets into `frontend/.env`.
+
+Backend:
+
 ```powershell
 cd backend
-pytest -q
+python -m pytest -q
+```
+
+Frontend:
+
+```powershell
+cd frontend
+npm test
+npm run build
 ```
 
 ## Authentication API
@@ -165,6 +186,10 @@ Duplicate email addresses return `409`.
 
 `POST /api/auth/login` accepts `{"email":"test@example.com","password":"..."}`.
 Invalid credentials return `401`.
+
+For a local login smoke test, create the account with the signup example above,
+then submit the same email and password to the login endpoint. The restaurant
+seeder does not create user accounts, so there are no built-in test credentials.
 
 ### Read and update profile
 
@@ -386,9 +411,12 @@ after deployment; local tests cannot prove the external services are reachable.
 
 ## Actual evaluation results
 
+- Report generated at **2026-12-27 10:08:36 UTC** by
+  `backend/evals/latest_report.json` using `gemini-3.5-flash-lite`.
 - Score: **38 / 40 passed**.
 - Pass rate: **95.0%**.
-- Constraint violations: 1 ({'refuse_or_alternative': 1}).
+- Constraint failures: **1** (`refuse_or_alternative`, intent 31).
+- Execution failures: **1** (intent 34 exceeded the 60-second timeout).
 - Passed intent IDs: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 32, 33, 35, 36, 37, 38, 39, 40.
 - Failed intent IDs: 31, 34.
 - Average tool calls: 1.9.
