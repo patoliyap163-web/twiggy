@@ -1,95 +1,129 @@
-import api from './api'
+import { API_BASE_URL, notifyUnauthorized, TOKEN_STORAGE_KEY } from "./api";
 
-export const chatService = {
-  send: (payload) => api.post('/api/chat', payload),
-  stream: async (payload, handlers = {}) => {
-    const token = localStorage.getItem('twiggy_access_token')
-    let response
-    try {
-      response = await fetch(
-        `${import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000'}/api/chat/stream`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'text/event-stream',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          },
-          body: JSON.stringify(payload),
-        },
-      )
-    } catch {
-      throw new Error('Twiggy Genie is temporarily unavailable. Please try again in a moment.')
-    }
-    if (!response.ok) {
-      if (response.status === 429) {
-        throw new Error('Twiggy Genie is busy right now. Please try again in a little while.')
-      }
-      if (response.status >= 500) {
-        throw new Error('Twiggy Genie is temporarily unavailable. Please try again in a moment.')
-      }
-      let detail = 'Twiggy Genie could not complete that request.'
-      try {
-        const body = await response.json()
-        detail = body.detail || detail
-      } catch {
-        // Keep the default error message.
-      }
-      throw new Error(detail)
-    }
-    if (!response.body) throw new Error('Streaming is not supported by this browser.')
+const SENSITIVE_LABEL = String.raw`(?:password(?:[_ -]?hash)?|passwd|passphrase|secret|client[_ -]?secret|app[_ -]?secret|api[_ -]?key|apikey|access[_ -]?key|authorization|auth|bearer|refresh[_ -]?token|access[_ -]?token|token|private[_ -]?key|credentials?|(?:[a-z][a-z0-9]*[_ -])?confirmation[_ -]?id)`;
+const LABELED_SECRET = new RegExp(
+  String.raw`(["']?\b${SENSITIVE_LABEL}\b["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}\]]+)`,
+  "gi",
+);
+const REDACTED_TOKEN_PATTERNS = [
+  /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi,
+  /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g,
+  /\bAIza[0-9A-Za-z_-]{30,}\b/g,
+];
 
-    const reader = response.body.getReader()
-    const decoder = new TextDecoder()
-    let buffer = ''
+function redactString(value) {
+  let safe = value.replace(LABELED_SECRET, '$1"[REDACTED]"');
+  for (const pattern of REDACTED_TOKEN_PATTERNS) {
+    safe = safe.replace(pattern, "[REDACTED]");
+  }
+  return safe;
+}
 
+export function sanitizePublicValue(value) {
+  const sensitiveKey = /(?:passwordhash|password|passwd|passphrase|secret|clientsecret|appsecret|apikey|accesskey|authorization|auth|bearer|token|refreshtoken|accesstoken|privatekey|credentials?|confirmationid)$/i;
+  const normalize = (key) => key.replace(/[_\-\s]+/g, "").toLowerCase();
+
+  if (Array.isArray(value)) {
+    return value.map(sanitizePublicValue);
+  }
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [
+        key,
+        sensitiveKey.test(normalize(key))
+          ? "[REDACTED]"
+          : sanitizePublicValue(item),
+      ]),
+    );
+  }
+  return typeof value === "string" ? redactString(value) : value;
+}
+
+function parseFrame(frame) {
+  let event = "message";
+  const data = [];
+  for (const line of frame.split(/\r?\n/)) {
+    if (!line || line.startsWith(":")) continue;
+    const separator = line.indexOf(":");
+    const field = separator < 0 ? line : line.slice(0, separator);
+    const value = separator < 0 ? "" : line.slice(separator + 1).replace(/^ /, "");
+    if (field === "event") event = value || event;
+    if (field === "data") data.push(value);
+  }
+  if (!data.length) return null;
+  return { event, data: JSON.parse(data.join("\n")) };
+}
+
+export async function consumeSseStream(stream, onEvent, signal) {
+  if (!stream?.getReader) {
+    throw new Error("The browser does not support streaming responses.");
+  }
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const cancelRead = () => {
+    void reader.cancel().catch(() => {});
+  };
+  signal?.addEventListener("abort", cancelRead, { once: true });
+
+  try {
     while (true) {
-      const { value, done } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      let separator = buffer.indexOf('\n\n')
-      while (separator !== -1) {
-        const block = buffer.slice(0, separator)
-        buffer = buffer.slice(separator + 2)
-        let event = 'message'
-        let data = ''
-        for (const line of block.split('\n')) {
-          if (line.startsWith('event:')) event = line.slice(6).trim()
-          if (line.startsWith('data:')) data += line.slice(5).trim()
-        }
-        if (event === 'done') {
-          handlers.onDone?.()
-          return
-        }
-        if (data) {
-          try {
-            const parsed = JSON.parse(data)
-            if (event === 'text') handlers.onText?.(parsed.text || '')
-            if (event === 'meta') handlers.onMeta?.(parsed)
-            if (event === 'activity') handlers.onActivity?.(parsed)
-            if (event === 'tool_call') {
-              handlers.onActivity?.({
-                id: parsed.id,
-                tool: parsed.name,
-                status: 'running',
-                arguments: parsed.arguments,
-              })
-            }
-            if (event === 'tool_result') {
-              handlers.onActivity?.({
-                id: parsed.id,
-                tool: parsed.name,
-                status: parsed.result?.error ? 'failed' : 'done',
-                result: parsed.result,
-              })
-            }
-          } catch {
-            handlers.onError?.('The response stream contained invalid data.')
-          }
-        }
-        separator = buffer.indexOf('\n\n')
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      const { value, done } = await reader.read();
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      buffer += decoder.decode(value, { stream: !done });
+
+      let boundary;
+      while ((boundary = /\r?\n\r?\n/.exec(buffer))) {
+        const frame = buffer.slice(0, boundary.index);
+        buffer = buffer.slice(boundary.index + boundary[0].length);
+        const parsed = parseFrame(frame);
+        if (parsed) onEvent(parsed.event, sanitizePublicValue(parsed.data));
       }
+
+      if (done) break;
     }
-    handlers.onDone?.()
-  },
+
+    if (buffer.trim()) {
+      const parsed = parseFrame(buffer);
+      if (parsed) onEvent(parsed.event, sanitizePublicValue(parsed.data));
+    }
+  } finally {
+    signal?.removeEventListener("abort", cancelRead);
+    if (signal?.aborted) {
+      await reader.cancel().catch(() => {});
+    }
+    reader.releaseLock();
+  }
+}
+
+export async function streamChat({ message, conversationId, signal, onEvent }) {
+  const url = import.meta.env.DEV
+    ? "/api/chat/stream"
+    : `${API_BASE_URL}/api/chat/stream`;
+  const token = localStorage.getItem(TOKEN_STORAGE_KEY);
+  if (!token) throw new Error("Please sign in to chat with Genie.");
+
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      Accept: "text/event-stream",
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      conversation_id: conversationId || null,
+      message,
+    }),
+    signal,
+  });
+
+  if (response.status === 401) notifyUnauthorized();
+  if (!response.ok) {
+    throw new Error(`Genie request failed (${response.status}). Please retry.`);
+  }
+  if (!response.headers.get("content-type")?.includes("text/event-stream")) {
+    throw new Error("Genie returned an unexpected response format.");
+  }
+  await consumeSseStream(response.body, onEvent, signal);
 }

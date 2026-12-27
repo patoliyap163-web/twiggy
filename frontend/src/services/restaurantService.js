@@ -1,10 +1,21 @@
-import api from './api'
+import { api } from "./api";
 
-export const restaurantService = {
-  list: (params = {}) => api.get('/api/restaurants', { params }),
-  get: (restaurantId) => api.get(`/api/restaurants/${restaurantId}`),
-  getMenu: (restaurantId, params = {}) =>
-    api.get(`/api/restaurants/${restaurantId}/menu`, { params }),
-  getDish: (restaurantId, dishId) =>
-    api.get(`/api/restaurants/${restaurantId}/menu/${dishId}`),
+export async function listRestaurants(params = {}, signal) {
+  const { data } = await api.get("/api/restaurants", { params, signal });
+  return data;
+}
+
+export async function getRestaurant(restaurantId, signal) {
+  const { data } = await api.get(`/api/restaurants/${encodeURIComponent(restaurantId)}`, {
+    signal,
+  });
+  return data;
+}
+
+export async function getMenu(restaurantId, params = {}, signal) {
+  const { data } = await api.get(
+    `/api/restaurants/${encodeURIComponent(restaurantId)}/menu`,
+    { params, signal },
+  );
+  return data;
 }
