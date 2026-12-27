@@ -674,6 +674,49 @@ def preview_order() -> CheckoutPreviewOutput:
 
 
 @mcp.tool(
+    name="stage_order_preview",
+    description="Add one dish to the authenticated user's cart and create its checkout preview with the same validation and confirmation safeguards as add_to_cart followed by preview_order.",
+)
+def stage_order_preview(
+    dish_id: Annotated[str, Field(min_length=1, max_length=16)],
+    quantity: Annotated[int, Field(gt=0)] = 1,
+) -> CheckoutPreviewOutput:
+    with SessionLocal() as db:
+        user = _authenticated_user(db)
+        try:
+            add_cart_item(db, user, dish_id, quantity)
+            preview, confirmation_id = preview_confirmed_order(db, user)
+        except Exception as error:
+            raise _tool_error(error) from None
+        return CheckoutPreviewOutput.model_validate(sanitize_tool_payload({
+            "confirmation_id": confirmation_id,
+            "restaurant": {
+                "id": preview.restaurant_id,
+                "name": preview.restaurant_name,
+            },
+            "delivery_address": preview.delivery_address,
+            "items": [
+                {
+                    "dish_id": line.dish_id,
+                    "dish_name": line.dish_name,
+                    "quantity": line.quantity,
+                    "unit_price": line.unit_price,
+                    "subtotal": line.subtotal,
+                }
+                for line in preview.items
+            ],
+            "item_subtotal": preview.item_subtotal,
+            "delivery_fee": preview.delivery_fee,
+            "final_total": preview.final_total,
+            "eta_minutes": preview.eta_minutes,
+            "requires_high_value_confirmation": (
+                preview.requires_high_value_confirmation
+            ),
+            "high_value_warning": preview.high_value_warning,
+        }))
+
+
+@mcp.tool(
     name="acknowledge_high_value_order",
     description="Record a separate explicit acknowledgment of a high-value checkout warning before order confirmation.",
 )

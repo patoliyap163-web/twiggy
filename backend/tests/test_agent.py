@@ -416,7 +416,8 @@ def test_function_response_uses_gemini_supported_user_role(agent_db):
     assert result.response == "Search complete."
 
 
-def test_stream_preview_redacts_confirmation_id(agent_db):
+@pytest.mark.parametrize("preview_tool", ["preview_order", "stage_order_preview"])
+def test_stream_preview_redacts_confirmation_id(agent_db, preview_tool):
     db, user = agent_db
     preview = {
         "confirmation_id": "stream-confirmation-id",
@@ -431,11 +432,16 @@ def test_stream_preview_redacts_confirmation_id(agent_db):
     class StreamingGemini:
         async def generate_stream(self, **_kwargs):
             async def chunks():
-                yield function_response("preview_order", {})
+                yield function_response(
+                    preview_tool,
+                    {"dish_id": "D001", "quantity": 1}
+                    if preview_tool == "stage_order_preview"
+                    else {},
+                )
                 yield text_response("Please approve the preview.")
             return chunks()
 
-    mcp = FakeMCP(calls={"preview_order": preview})
+    mcp = FakeMCP(calls={preview_tool: preview})
     service = AgentConversationService(
         db,
         user,
@@ -455,9 +461,12 @@ def test_stream_preview_redacts_confirmation_id(agent_db):
     assert "confirmation_id" not in repr(meta)
     assert meta["confirmation_required"] is True
     assert meta["preview"]["confirmation_required"] is True
+    if preview_tool == "stage_order_preview":
+        assert meta["cart_action"] == "add_to_cart"
 
 
-def test_preview_requires_approval_before_place(agent_db):
+@pytest.mark.parametrize("preview_tool", ["preview_order", "stage_order_preview"])
+def test_preview_requires_approval_before_place(agent_db, preview_tool):
     db, user = agent_db
     preview = {
         "confirmation_id": "secure-preview-id",
@@ -470,13 +479,18 @@ def test_preview_requires_approval_before_place(agent_db):
     }
     mcp = FakeMCP(
         calls={
-            "preview_order": preview,
+            preview_tool: preview,
             "place_order": {"id": "ORDER1", "status": "PLACED", "final_total": 200},
         }
     )
     gemini = FakeGemini(
         [
-            function_response("preview_order", {}),
+            function_response(
+                preview_tool,
+                {"dish_id": "D001", "quantity": 1}
+                if preview_tool == "stage_order_preview"
+                else {},
+            ),
             text_response("The preview total is 200. Please confirm exactly this preview."),
         ]
     )
@@ -490,6 +504,8 @@ def test_preview_requires_approval_before_place(agent_db):
     )
     assert preview_result.confirmation_required is True
     assert "confirmation_id" not in preview_result.preview
+    if preview_tool == "stage_order_preview":
+        assert preview_result.cart_action == "add_to_cart"
     assert pending is not None
     assert "confirmation_id" not in pending.preview
     assert pending.encrypted_confirmation_id
@@ -878,6 +894,7 @@ def test_agent_dispatches_only_allowlisted_mcp_tools(agent_db):
         "add_to_cart",
         "view_cart",
         "preview_order",
+        "stage_order_preview",
         "acknowledge_high_value_order",
         "place_order",
         "track_order",
@@ -900,6 +917,12 @@ def test_agent_dispatches_only_allowlisted_mcp_tools(agent_db):
             "view_cart": {"items": []},
             "preview_order": {
                 "confirmation_id": "allowlisted-preview",
+                "restaurant": {"id": "R001"},
+                "items": [],
+                "final_total": 0,
+            },
+            "stage_order_preview": {
+                "confirmation_id": "allowlisted-stage-preview",
                 "restaurant": {"id": "R001"},
                 "items": [],
                 "final_total": 0,

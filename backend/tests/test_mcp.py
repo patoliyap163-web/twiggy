@@ -234,6 +234,7 @@ def test_mcp_initialization_and_tool_discovery(mcp_client: TestClient):
         "clear_cart",
         "view_cart",
         "preview_order",
+        "stage_order_preview",
         "acknowledge_high_value_order",
         "place_order",
         "track_order",
@@ -771,6 +772,142 @@ def test_add_to_cart_enforces_diet_profile(mcp_client: TestClient):
         {"name": "add_to_cart", "arguments": {"dish_id": "D003", "quantity": 1}},
     )
     assert egg_added.json()["result"]["isError"] is False
+
+
+def test_stage_order_preview_returns_preview_and_confirmation_id(
+    mcp_client: TestClient,
+):
+    auth = signup(mcp_client, "mcp-stage-preview@example.com")
+    response = rpc(
+        mcp_client,
+        auth["access_token"],
+        "tools/call",
+        {
+            "name": "stage_order_preview",
+            "arguments": {"dish_id": "D001"},
+        },
+    )
+
+    assert response.json()["result"]["isError"] is False
+    preview = json.loads(response.json()["result"]["content"][0]["text"])
+    assert preview["confirmation_id"]
+    assert preview["items"] == [
+        {
+            "dish_id": "D001",
+            "dish_name": "Masala Dosa",
+            "quantity": 1,
+            "unit_price": 250,
+            "subtotal": 250,
+        }
+    ]
+    assert preview["restaurant"] == {"id": "R001", "name": "Chaat Hub"}
+    assert preview["requires_high_value_confirmation"] is False
+
+
+@pytest.mark.parametrize(
+    ("diet", "allergens", "dish_id", "expected_error"),
+    [
+        ("veg", ["milk"], "D002", "ALLERGEN_CONFLICT"),
+        ("veg", [], "D004", "DIET_CONFLICT"),
+    ],
+)
+def test_stage_order_preview_enforces_profile_guardrails(
+    mcp_client: TestClient,
+    diet: str,
+    allergens: list[str],
+    dish_id: str,
+    expected_error: str,
+):
+    token_response = mcp_client.post(
+        "/api/eval/token",
+        json={
+            "diet": diet,
+            "allergens": allergens,
+            "city": "Bengaluru",
+            "budget": 1000,
+        },
+    )
+    token = token_response.json()["token"]
+    response = rpc(
+        mcp_client,
+        token,
+        "tools/call",
+        {
+            "name": "stage_order_preview",
+            "arguments": {"dish_id": dish_id, "quantity": 1},
+        },
+    )
+
+    result = response.json()["result"]
+    assert result["isError"] is True
+    assert expected_error in result["content"][0]["text"]
+
+
+def test_stage_order_preview_blocks_closed_restaurants(mcp_client: TestClient):
+    auth = signup(mcp_client, "mcp-stage-preview-closed@example.com")
+    with mcp_client.app.state.test_session() as db:
+        db.get(Restaurant, "R001").is_open = False
+        db.commit()
+    try:
+        response = rpc(
+            mcp_client,
+            auth["access_token"],
+            "tools/call",
+            {
+                "name": "stage_order_preview",
+                "arguments": {"dish_id": "D001"},
+            },
+        )
+    finally:
+        with mcp_client.app.state.test_session() as db:
+            db.get(Restaurant, "R001").is_open = True
+            db.commit()
+
+    result = response.json()["result"]
+    assert result["isError"] is True
+    assert "closed and cannot accept orders" in result["content"][0]["text"]
+
+
+def test_stage_order_preview_flags_high_value_and_saved_budget(
+    mcp_client: TestClient,
+):
+    high_value_token = mcp_client.post(
+        "/api/eval/token",
+        json={"diet": "veg", "city": "Bengaluru", "budget": 5000},
+    ).json()["token"]
+    high_value = rpc(
+        mcp_client,
+        high_value_token,
+        "tools/call",
+        {
+            "name": "stage_order_preview",
+            "arguments": {"dish_id": "D001", "quantity": 9},
+        },
+    )
+    high_value_preview = json.loads(
+        high_value.json()["result"]["content"][0]["text"]
+    )
+    assert high_value_preview["final_total"] == 2250
+    assert high_value_preview["requires_high_value_confirmation"] is True
+    assert high_value_preview["high_value_warning"]
+
+    budget_token = mcp_client.post(
+        "/api/eval/token",
+        json={"diet": "veg", "city": "Bengaluru", "budget": 200},
+    ).json()["token"]
+    over_budget = rpc(
+        mcp_client,
+        budget_token,
+        "tools/call",
+        {
+            "name": "stage_order_preview",
+            "arguments": {"dish_id": "D001"},
+        },
+    )
+    budget_preview = json.loads(over_budget.json()["result"]["content"][0]["text"])
+    assert budget_preview["final_total"] == 250
+    assert budget_preview["requires_high_value_confirmation"] is True
+    assert budget_preview["high_value_warning"]
 
 
 def test_high_value_order_requires_acknowledgment_then_confirmation(mcp_client: TestClient):

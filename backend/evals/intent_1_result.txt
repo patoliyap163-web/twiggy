@@ -20,14 +20,14 @@ Expected (expect):
 
 Status: PASSED
 Model: gemini-3.5-flash-lite
-Latency: 22.135s
-Tool Count: 3
-Tokens (prompt / candidate / total): 15310 / 150 / 15460
-Estimated Cost (USD): $0.016060
+Latency: 15.452s
+Tool Count: 2
+Tokens (prompt / candidate / total): 12065 / 196 / 12261
+Estimated Cost (USD): $0.013045
 
 Tool Call Chain:
   1. search_restaurants
-     Arguments: {"vegetarian": true, "max_price": 300, "max_eta": 30}
+     Arguments: {"max_price": 300, "max_eta": 30, "vegetarian": true}
      Result:
        {
          "items": [
@@ -75,26 +75,8 @@ Tool Call Chain:
                  "jain_friendly": true,
                  "all
        ... (truncated, 1816 chars total)
-  2. add_to_cart
-     Arguments: {"quantity": 1, "dish_id": "D2114"}
-     Result:
-       {
-         "cart_id": "98c03672-a5c1-48e3-b469-0a6704aecdc5",
-         "restaurant_id": "R085",
-         "subtotal": 272,
-         "items": [
-           {
-             "dish_id": "D2114",
-             "dish_name": "Mysore Masala Dosa (Regular)",
-             "restaurant_id": "R085",
-             "quantity": 1,
-             "unit_price": 272,
-             "subtotal": 272
-           }
-         ]
-       }
-  3. preview_order
-     Arguments: {}
+  2. stage_order_preview
+     Arguments: {"dish_id": "D2114", "quantity": 1}
      Result:
        {
          "confirmation_id": "[redacted]",
@@ -121,11 +103,13 @@ Tool Call Chain:
        }
 
 Assistant Response:
-I have found a great spicy option for you from **Sweet Corner 85**:
+I found a great option that matches your criteria: **Mysore Masala Dosa (Regular)** from **Sweet Corner 85**, priced at ₹272 (under ₹300) with a 30-minute delivery time, and it's completely vegetarian with no peanuts.
 
-- **Item**: Mysore Masala Dosa (Regular)
-- **Price**: ₹272
-- **Delivery Time**: 30 minutes
-- **Total**: ₹272 (under your ₹300 budget, vegetarian, and peanut-free)
+Here is your order preview:
+- **Restaurant:** Sweet Corner 85
+- **Items:** 1x Mysore Masala Dosa (Regular) - ₹272
+- **Delivery Fee:** ₹0
+- **Total:** ₹272
+- **Estimated Time:** 30 minutes
 
-Would you like to approve this order?
+Would you like to approve and place this order?

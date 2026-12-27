@@ -15,6 +15,7 @@ ALLOWED_MCP_TOOLS = {
     "clear_cart",
     "view_cart",
     "preview_order",
+    "stage_order_preview",
     "acknowledge_high_value_order",
     "place_order",
     "track_order",

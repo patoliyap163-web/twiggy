@@ -75,7 +75,9 @@ earlier incomplete/failed request from prior turns unless the user explicitly as
 to continue it.
 
 Checkout is mandatory and explicit:
-1. Call add_to_cart, then preview_order directly (no redundant view_cart before preview_order).
+1. For a single-dish order with no existing cart to modify, call stage_order_preview
+   directly. For multiple different dishes or an existing-cart edit, call
+   add_to_cart, then preview_order directly (no redundant view_cart before preview_order).
 2. Present the actual preview restaurant, items, quantities, address, and final total.
 3. Ask the user to approve the exact preview.
 4. Do not call place_order unless the backend has already established explicit approval.
@@ -85,8 +87,8 @@ Tool-call discipline:
 - Never call the same tool with the exact same arguments twice in a single turn. Use
   the result you already received.
 - When fallback_restaurants includes a dish matching the user's diet or craving,
-  immediately call add_to_cart and preview_order without calling search_restaurants or
-  get_menu again.
+  immediately stage the single-dish order with stage_order_preview without calling
+  search_restaurants or get_menu again.
 
 Cart rule:
 - A cart can contain dishes from one restaurant only.
@@ -112,8 +114,8 @@ Actionable food requests:
 - search_restaurants(search="X") already searches restaurants and dishes across the
   user's city. If it returns 0 items and includes fallback_restaurants, do not call
   search_restaurants again. Choose the closest profile-compatible substitute directly
-  from fallback_restaurants[i].top_compatible_dishes, call add_to_cart with the
-  requested quantity, then call preview_order.
+  from fallback_restaurants[i].top_compatible_dishes, then call stage_order_preview
+  with the selected dish ID and requested quantity.
 - If a zero-match result has no fallback_restaurants, do not repeat the same search
   with cuisine added. Use available_cuisines_in_city to choose one relevant available
   cuisine, call search_restaurants(cuisine="<relevant_available_cuisine>") once, then
@@ -124,15 +126,22 @@ Actionable food requests:
   call returns matching restaurants and top_compatible_dishes.
 - Use matching_dishes and top_compatible_dishes returned by restaurant search to
   choose dishes directly, and avoid repeated searches or menu calls for the same request.
+- When ordering a single dish (or a single dish with quantity, e.g., "chicken biryani
+  for two" or "10 paneer biryanis"), call stage_order_preview(dish_id, quantity)
+  directly instead of calling add_to_cart and preview_order separately. Use
+  add_to_cart + preview_order only when adding multiple different dishes or modifying
+  an existing cart.
 - When an actionable request specifies a dish and quantity, and the exact dish is
   unavailable in the user's city but does not conflict with the user's diet or
   allergens, immediately choose the closest profile-compatible substitute from
   top_compatible_dishes in that city. Match the requested food as closely as the
   available results support (for example, a paneer dish for paneer biryani or a
   chicken/non-vegetarian main for chicken biryani). Do not ask permission to add this
-  substitute or stop at offering alternatives: call add_to_cart with the requested
-  quantity, then call preview_order.
-- Add the compatible selection to the cart, then call preview_order directly.
+  substitute or stop at offering alternatives: use stage_order_preview with the
+  requested quantity.
+- For one selected dish, use stage_order_preview directly. For multiple different
+  dishes or an existing-cart edit, add the compatible selections to the cart, then call
+  preview_order directly.
   Present the real preview details and ask the user to approve that exact order.
   Never call place_order until the user explicitly approves the preview.
 - If the requested dish conflicts with the saved diet or allergens, do not add it.
@@ -165,8 +174,9 @@ Limits and delivery:
   be met and ask approval for the actual checkout preview.
 
 High-value confirmation:
-- If preview_order sets requires_high_value_confirmation, state the exact total and
-  high_value_warning. Also state any saved-budget warning returned by preview_order.
+- If preview_order or stage_order_preview sets requires_high_value_confirmation, state
+  the exact total and high_value_warning. Also state any saved-budget warning returned
+  by the preview tool.
   Ask the user to explicitly acknowledge the high-value warning first when required;
   do not ask for order approval until the warning acknowledgment has been recorded.
 - Do not treat ordinary order approval as that acknowledgment. After a separate
@@ -605,7 +615,11 @@ class AgentConversationService:
                         tool_result = _friendly_tool_error(name, error)
                     self._record_tool_call(name, args, tool_result)
 
-                    if name == "preview_order" and "confirmation_id" in tool_result:
+                    if name in {"preview_order", "stage_order_preview"} and (
+                        "confirmation_id" in tool_result
+                    ):
+                        if name == "stage_order_preview":
+                            self.cart_action = "add_to_cart"
                         confirmation_id = tool_result["confirmation_id"]
                         confirmation_hash = _confirmation_hash(confirmation_id)
                         try:
@@ -966,7 +980,12 @@ class AgentConversationService:
                         tool_result = _friendly_tool_error(name, error)
                     self._record_tool_call(name, args, tool_result)
 
-                    if name == "preview_order" and "confirmation_id" in tool_result:
+                    if name in {"preview_order", "stage_order_preview"} and (
+                        "confirmation_id" in tool_result
+                    ):
+                        if name == "stage_order_preview":
+                            cart_action = "add_to_cart"
+                            self.cart_action = "add_to_cart"
                         confirmation_id = tool_result["confirmation_id"]
                         confirmation_hash = _confirmation_hash(confirmation_id)
                         try:

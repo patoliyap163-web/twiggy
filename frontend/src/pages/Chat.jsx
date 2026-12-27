@@ -32,6 +32,7 @@ function formatToolSummary(activity) {
       clear_cart: 'Clearing cart…',
       view_cart: 'Checking cart…',
       preview_order: 'Preparing order preview…',
+      stage_order_preview: 'Adding item and preparing order preview…',
       acknowledge_high_value_order: 'Recording high-value acknowledgment…',
       place_order: 'Placing order…',
       track_order: `Tracking order ${args.order_id ? `#${String(args.order_id).slice(0, 8)}` : ''}…`,
@@ -75,6 +76,12 @@ function formatToolSummary(activity) {
       return result.final_total != null
         ? `Prepared order preview (₹${result.final_total})`
         : 'Prepared order preview'
+    case 'stage_order_preview': {
+      const item = result.items?.[0]
+      const name = item?.dish_name || args.dish_id || 'item'
+      const quantity = item?.quantity ?? args.quantity ?? 1
+      return `Added ${name} ×${quantity} and prepared order preview (₹${result.final_total})`
+    }
     case 'acknowledge_high_value_order':
       return 'Recorded high-value order acknowledgment'
     case 'place_order':
@@ -316,7 +323,7 @@ export default function Chat() {
             }
             return next
           })
-          cartRefreshRequested = Boolean(data.cart || data.order)
+          cartRefreshRequested = Boolean(data.cart || data.order || data.preview)
           if (speechEnabled && assistantTextRef.current) {
             window.speechSynthesis?.cancel()
             const utterance = new SpeechSynthesisUtterance(assistantTextRef.current)
