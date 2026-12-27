@@ -3,12 +3,14 @@ from datetime import timedelta
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.config import get_settings
 from app.core.security import create_access_token
 from app.database import Base, get_db
+import app.main as main
 from app.main import app
 from app.models.user import User
 
@@ -16,6 +18,7 @@ from app.models.user import User
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setenv("JWT_SECRET_KEY", "test-only-signing-secret-not-for-production")
+    monkeypatch.setenv("APP_ENV", "development")
     get_settings.cache_clear()
     test_engine = create_engine(
         "sqlite://",
@@ -257,3 +260,42 @@ def test_profile_validation_rejects_invalid_diet_and_budget(client: TestClient):
     )
 
     assert response.status_code == 422
+
+
+def test_health_readiness_checks_database_and_cors_preflight(client: TestClient):
+    cors_middleware = next(
+        middleware
+        for middleware in app.user_middleware
+        if middleware.cls.__name__ == "CORSMiddleware"
+    )
+    allowed_origin = cors_middleware.kwargs["allow_origins"][0]
+    ready = client.get("/api/health/ready")
+    preflight = client.options(
+        "/api/chat/stream",
+        headers={
+            "Origin": allowed_origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "authorization,content-type",
+        },
+    )
+
+    assert ready.status_code == 200
+    assert ready.json() == {"status": "ready", "database": "ok"}
+    assert preflight.status_code == 200
+    assert preflight.headers["access-control-allow-origin"] == allowed_origin
+    assert "authorization" in preflight.headers["access-control-allow-headers"].lower()
+
+
+def test_health_readiness_returns_generic_error_when_database_is_unavailable(
+    client: TestClient,
+    monkeypatch,
+):
+    def fail_connection():
+        raise SQLAlchemyError("connection details must not be exposed")
+
+    monkeypatch.setattr(main, "check_database_connection", fail_connection)
+
+    response = client.get("/api/health/ready")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Database is not ready"}

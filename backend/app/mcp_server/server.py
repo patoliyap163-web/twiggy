@@ -15,7 +15,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.database import SessionLocal
 from app.models.dish import Dish
 from app.models.restaurant import Restaurant
@@ -93,24 +93,38 @@ class TwiggyTokenVerifier(TokenVerifier):
         )
 
 
+def create_transport_security_settings(
+    settings: Settings | None = None,
+) -> TransportSecuritySettings:
+    settings = settings or get_settings()
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=settings.resolved_mcp_allowed_hosts,
+        allowed_origins=settings.resolved_mcp_allowed_origins,
+    )
+
+
+def create_auth_settings(settings: Settings | None = None) -> AuthSettings:
+    settings = settings or get_settings()
+    return AuthSettings(
+        issuer_url=settings.resolved_mcp_issuer_url,
+        resource_server_url=settings.resolved_mcp_resource_server_url,
+        required_scopes=["twiggy"],
+        # Existing app JWTs have no resource/audience claim; signature, expiry,
+        # token type, and active-user checks remain enforced by TwiggyTokenVerifier.
+        validate_token_resource=False,
+    )
+
+
 mcp = FastMCP(
     name="Twiggy Genie",
     instructions="Authenticated food discovery and cart tools for Twiggy Genie.",
     streamable_http_path="/",
     stateless_http=True,
     json_response=True,
-    transport_security=TransportSecuritySettings(
-        enable_dns_rebinding_protection=True,
-        allowed_hosts=["127.0.0.1:*", "localhost:*", "testserver"],
-        allowed_origins=["http://127.0.0.1:*", "http://localhost:*"],
-    ),
+    transport_security=create_transport_security_settings(),
     token_verifier=TwiggyTokenVerifier(),
-    auth=AuthSettings(
-        issuer_url="http://127.0.0.1:8000",
-        resource_server_url="http://127.0.0.1:8000/mcp",
-        required_scopes=["twiggy"],
-        validate_token_resource=False,
-    ),
+    auth=create_auth_settings(),
 )
 
 

@@ -23,6 +23,7 @@ from app.services.delivery_service import restaurant_accepting_orders
 @pytest.fixture
 def commerce_client(monkeypatch):
     monkeypatch.setenv("JWT_SECRET_KEY", "test-only-commerce-signing-secret")
+    monkeypatch.setenv("APP_ENV", "development")
     from app.config import get_settings
 
     get_settings.cache_clear()

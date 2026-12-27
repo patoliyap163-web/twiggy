@@ -38,7 +38,7 @@ export function normalizeApiBaseUrl(value) {
 const configuredApiBaseUrl = import.meta.env.VITE_API_BASE_URL?.trim();
 export const API_BASE_URL = normalizeApiBaseUrl(
   configuredApiBaseUrl ||
-    (import.meta.env.DEV ? DEFAULT_DEV_API_BASE_URL : window.location.origin),
+    (import.meta.env.DEV ? DEFAULT_DEV_API_BASE_URL : ""),
 );
 
 export const api = axios.create({

@@ -10,6 +10,8 @@ from google.genai import types
 
 _request_spacing_lock = threading.Lock()
 _next_model_request_at = 0.0
+_api_key_rotation_lock = threading.Lock()
+_next_api_key_index = 0
 GEMINI_RETRY_DELAYS_SECONDS = (5, 10, 20)
 
 
@@ -43,6 +45,14 @@ def _wait_for_model_slot(min_interval_seconds: float) -> None:
         _next_model_request_at = time.monotonic() + min_interval_seconds
 
 
+def _next_starting_key_index(key_count: int) -> int:
+    global _next_api_key_index
+    with _api_key_rotation_lock:
+        key_index = _next_api_key_index % key_count
+        _next_api_key_index = (key_index + 1) % key_count
+        return key_index
+
+
 class GeminiService:
     def __init__(
         self,
@@ -60,11 +70,12 @@ class GeminiService:
             if normalized and normalized not in seen_keys:
                 self.api_keys.append(normalized)
                 seen_keys.add(normalized)
-        self._key_index = 0
         self.api_key = self.api_keys[0] if self.api_keys else ""
         self.model = model
         self.timeout_seconds = timeout_seconds
         self.request_spacing_seconds = request_spacing_seconds
+        self._clients_lock = threading.Lock()
+        self._clients = {}
         self.usage_metadata = {
             "prompt_token_count": 0,
             "candidates_token_count": 0,
@@ -73,33 +84,41 @@ class GeminiService:
         self.client = (
             genai.Client(api_key=self.api_key) if self.api_key else None
         )
+        if self.client is not None:
+            self._clients[self.api_key] = self.client
 
-    def _rotate_client(self) -> None:
-        self._key_index = (self._key_index + 1) % len(self.api_keys)
-        self.api_key = self.api_keys[self._key_index]
-        self.client = genai.Client(api_key=self.api_key)
+    def _client_for_key(self, key_index: int):
+        api_key = self.api_keys[key_index]
+        with self._clients_lock:
+            client = self._clients.get(api_key)
+            if client is None:
+                client = genai.Client(api_key=api_key)
+                self._clients[api_key] = client
+            return client
 
     async def _with_key_rotation(
         self,
         operation: Callable[[Any], Awaitable[Any]],
     ) -> Any:
-        if self.client is None:
+        if not self.api_keys:
             raise RuntimeError(
                 "GEMINI_API_KEYS or GEMINI_API_KEY is not configured"
             )
 
+        starting_key_index = _next_starting_key_index(len(self.api_keys))
+        key_index = starting_key_index
         attempts_in_cycle = 0
         backoff_index = 0
         while True:
             try:
-                return await operation(self.client)
+                return await operation(self._client_for_key(key_index))
             except Exception as error:
                 if not _is_retryable_gemini_error(error):
                     raise
 
                 attempts_in_cycle += 1
                 if attempts_in_cycle < len(self.api_keys):
-                    self._rotate_client()
+                    key_index = (key_index + 1) % len(self.api_keys)
                     continue
                 if backoff_index >= len(GEMINI_RETRY_DELAYS_SECONDS):
                     raise
@@ -107,7 +126,7 @@ class GeminiService:
                 await asyncio.sleep(GEMINI_RETRY_DELAYS_SECONDS[backoff_index])
                 backoff_index += 1
                 attempts_in_cycle = 0
-                self._rotate_client()
+                key_index = starting_key_index
 
     def _record_usage(self, metadata: Any) -> None:
         if metadata is None:

@@ -25,6 +25,7 @@ import app.mcp_server.server as mcp_server
 def mcp_client():
     monkeypatch = pytest.MonkeyPatch()
     monkeypatch.setenv("JWT_SECRET_KEY", "test-only-mcp-signing-secret-at-least-32")
+    monkeypatch.setenv("APP_ENV", "development")
     get_settings.cache_clear()
     engine = create_engine(
         "sqlite://",
@@ -701,11 +702,27 @@ def test_mcp_cart_edit_tools_and_untrusted_text_sanitization(
 def test_evaluation_token_authenticates_with_mcp(mcp_client: TestClient):
     token_response = mcp_client.post(
         "/api/eval/token",
-        json={"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 1000},
+        json={
+            "diet": "veg",
+            "allergens": [],
+            "city": "Vijayawada",
+            "budget": 500,
+        },
     )
     assert token_response.status_code == 201
     tools = rpc(mcp_client, token_response.json()["token"], "tools/list", {})
     assert tools.status_code == 200
+    tool_names = {tool["name"] for tool in tools.json()["result"]["tools"]}
+    assert {
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "view_cart",
+        "preview_order",
+        "place_order",
+        "track_order",
+        "cancel_order",
+    }.issubset(tool_names)
 
 
 def test_add_to_cart_blocks_profile_allergens(mcp_client: TestClient):

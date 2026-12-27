@@ -32,7 +32,7 @@ async def chat(
         api_keys=settings.resolved_gemini_api_keys,
         model=settings.gemini_model,
     )
-    mcp = MCPToolClient(settings.mcp_url)
+    mcp = MCPToolClient(settings.resolved_mcp_url)
     service = AgentConversationService(
         db=db,
         user=user,
@@ -62,7 +62,7 @@ async def chat_stream(
         api_keys=settings.resolved_gemini_api_keys,
         model=settings.gemini_model,
     )
-    mcp = MCPToolClient(settings.mcp_url)
+    mcp = MCPToolClient(settings.resolved_mcp_url)
     service = AgentConversationService(
         db=db,
         user=user,

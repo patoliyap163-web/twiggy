@@ -11,12 +11,20 @@ class Base(DeclarativeBase):
 
 
 settings = get_settings()
+database_url = settings.resolved_database_url
 connect_args = (
     {"check_same_thread": False}
-    if settings.database_url.startswith("sqlite")
+    if database_url.drivername.startswith("sqlite")
     else {}
 )
-engine = create_engine(settings.database_url, connect_args=connect_args)
+engine_options = {"pool_pre_ping": True}
+if settings.is_production:
+    engine_options.update(pool_size=5, max_overflow=2, pool_timeout=30)
+engine = create_engine(
+    database_url,
+    connect_args=connect_args,
+    **engine_options,
+)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
 
@@ -125,11 +133,11 @@ def ensure_postgresql_schema_compatibility(connection) -> None:
 
 def ensure_schema_compatibility() -> None:
     """Apply small compatibility migrations before metadata creation."""
-    if settings.database_url.startswith(("postgresql", "postgres")):
+    if engine.dialect.name == "postgresql":
         with engine.begin() as connection:
             ensure_postgresql_schema_compatibility(connection)
         return
-    if not settings.database_url.startswith("sqlite"):
+    if engine.dialect.name != "sqlite":
         return
     with engine.begin() as connection:
         table = connection.exec_driver_sql(

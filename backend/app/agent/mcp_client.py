@@ -67,6 +67,7 @@ class MCPToolClient:
     ) -> dict:
         if name not in ALLOWED_MCP_TOOLS:
             raise ValueError("Tool execution is not allowed")
+        tool_error = None
         async with httpx.AsyncClient(
             headers={"Authorization": f"Bearer {bearer_token}"},
             timeout=httpx.Timeout(30.0, read=60.0),
@@ -82,19 +83,22 @@ class MCPToolClient:
                         error_message = _tool_error_message(name, result.content)
                         if name in {"preview_order", "stage_order_preview"}:
                             return {"error": error_message}
-                        raise RuntimeError(error_message)
-                    if result.structuredContent is not None:
+                        tool_error = error_message
+                    elif result.structuredContent is not None:
                         return result.structuredContent
-                    text = "\n".join(
-                        item.text
-                        for item in result.content
-                        if getattr(item, "text", None)
-                    )
-                    if text:
-                        import json
+                    else:
+                        text = "\n".join(
+                            item.text
+                            for item in result.content
+                            if getattr(item, "text", None)
+                        )
+                        if text:
+                            import json
 
-                        try:
-                            return json.loads(text)
-                        except json.JSONDecodeError:
-                            return {"text": text}
-                    return {}
+                            try:
+                                return json.loads(text)
+                            except json.JSONDecodeError:
+                                return {"text": text}
+        if tool_error is not None:
+            raise RuntimeError(tool_error)
+        return {}

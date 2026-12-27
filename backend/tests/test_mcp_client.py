@@ -55,7 +55,10 @@ def test_tool_errors_are_returned_as_clean_results(monkeypatch):
 def test_non_preview_tool_errors_remain_exceptions(monkeypatch):
     @asynccontextmanager
     async def fake_streamable_http_client(*_args, **_kwargs):
-        yield None, None, None
+        try:
+            yield None, None, None
+        except Exception as error:
+            raise ExceptionGroup("MCP task group failed", [error]) from error
 
     monkeypatch.setattr(
         mcp_client, "streamable_http_client", fake_streamable_http_client

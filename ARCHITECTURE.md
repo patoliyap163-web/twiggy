@@ -276,6 +276,43 @@ service's independent authorization and validation checks.
 - SQLAlchemy JSON fields preserve portable allergen lists and JSONB on PostgreSQL.
 - Official dataset ids are retained as primary keys for competition compatibility.
 
+## Environment-specific deployment configuration
+
+The same codebase supports local development and production. `APP_ENV` defaults
+to `development`; `PORT` defaults to `8000`. Local settings keep SQLite,
+localhost Vite/API/MCP URLs, the deterministic `13:00` IST store clock, and
+explicit localhost CORS/MCP allowlists. MCP transport security uses exact
+`Host` and `Origin` values derived from the configured port rather than
+wildcard-host patterns.
+
+In production, startup validates a 32-byte JWT secret, Gemini keys, a valid
+Fernet checkout-encryption key, a PostgreSQL database URL, the production store
+clock (`STORE_SIMULATED_TIME=real`), and explicit HTTPS MCP/CORS URLs and
+allowlists. Production database URLs using `postgresql://` are normalized to
+`postgresql+psycopg://`; `sslmode=require` is added if the URL has no SSL mode.
+SQLAlchemy uses pre-ping and a bounded connection pool. The app does not reset
+database contents on startup; the dataset seeder refuses to overwrite an
+already seeded database unless explicitly passed `--reset`.
+
+FastAPI and MCP remain in one Render process. Genie calls the local MCP endpoint
+at `http://127.0.0.1:<PORT>/mcp/` by default, while the MCP SDK advertises the
+configured public HTTPS `MCP_ISSUER_URL` and `MCP_RESOURCE_SERVER_URL`. The
+deployed Render hostname and explicitly configured frontend origins are
+allowlisted; wildcard production origins/hosts are rejected. The React
+production bundle requires `VITE_API_BASE_URL`, normally the Render API origin,
+and does not silently use the Vercel page origin as an API fallback.
+
+The application JWT format has no `aud` or MCP resource claim. MCP token
+resource matching therefore remains disabled to preserve issued Twiggy tokens;
+authentication still verifies the JWT signature, expiry, access-token type,
+and active user in the database. The URLs in protected-resource metadata do not
+add an OAuth authorization-code flow: an MCP client must receive a bearer JWT
+from Twiggy signup/login or `POST /api/eval/token`.
+
+`GET /api/health` is a liveness response. `GET /api/health/ready` runs a
+database `SELECT 1` and returns only a generic 503 message if the database is
+unavailable, suitable for a hosting-platform readiness check.
+
 ## Latest recorded 40-intent evaluation
 
 The checked-in `backend/evals/latest_report.json` was generated on 2026-12-27 at

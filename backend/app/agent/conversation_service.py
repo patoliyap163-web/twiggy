@@ -38,7 +38,7 @@ APPROVAL_PATTERNS = (
     r"proceed with(?: (?:the|this|my))? order",
 )
 CANCEL_PATTERNS = (
-    r"\b(cancel|do not|don't|stop)\b.{0,20}\b(order|checkout|it|this|preview)\b",
+    r"\b(cancel|stop)\b.{0,20}\b(order|checkout|it|this|preview)\b",
 )
 HIGH_VALUE_ACK_PATTERNS = (
     r"(?:i )?(?:acknowledge|understand|accept) (?:the )?(?:high[- ]value|budget|order total)(?: warning| limit| notice)?",

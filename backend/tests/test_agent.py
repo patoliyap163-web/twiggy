@@ -15,7 +15,11 @@ from app.agent.gemini_service import GeminiService
 from app.database import Base
 from app.models.conversation import Conversation, ConversationMessage, PendingCheckout
 from app.models.user import User
-from app.agent.conversation_service import _approval, _high_value_acknowledgment
+from app.agent.conversation_service import (
+    _approval,
+    _cancel,
+    _high_value_acknowledgment,
+)
 from app.core.confirmation_crypto import encrypt_confirmation_id
 from app.core.confirmation_crypto import decrypt_confirmation_id
 from app.core.confirmation_crypto import ConfirmationEncryptionError
@@ -233,6 +237,7 @@ def test_gemini_api_keys_only_rotates_on_rate_limit(monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     settings = Settings(_env_file=None)
     assert settings.resolved_gemini_api_keys == ["k1", "k2"]
+    monkeypatch.setattr("app.agent.gemini_service._next_api_key_index", 0)
 
     created_keys = []
     attempted_keys = []
@@ -273,6 +278,42 @@ def test_gemini_api_keys_only_rotates_on_rate_limit(monkeypatch):
     assert attempted_keys == ["k1", "k2"]
 
 
+def test_gemini_requests_rotate_starting_keys_round_robin(monkeypatch):
+    monkeypatch.setattr("app.agent.gemini_service._next_api_key_index", 0)
+    monkeypatch.setattr(
+        "app.agent.gemini_service._wait_for_model_slot",
+        lambda _interval: None,
+    )
+    attempted_keys = []
+
+    def fake_client(api_key):
+        class FakeModels:
+            def generate_content(self, **_kwargs):
+                attempted_keys.append(api_key)
+                return SimpleNamespace(usage_metadata=None)
+
+        return SimpleNamespace(models=FakeModels())
+
+    monkeypatch.setattr("app.agent.gemini_service.genai.Client", fake_client)
+
+    async def generate_requests():
+        for _ in range(5):
+            gemini = GeminiService(
+                api_key="",
+                api_keys=["k1", "k2", "k3", "k4"],
+                model="gemini-test",
+            )
+            await gemini.generate(
+                system_instruction="",
+                contents=[],
+                declarations=[],
+            )
+
+    asyncio.run(generate_requests())
+
+    assert attempted_keys == ["k1", "k2", "k3", "k4", "k1"]
+
+
 def test_gemini_keys_are_trimmed_and_deduplicated():
     settings = Settings(
         _env_file=None,
@@ -283,6 +324,7 @@ def test_gemini_keys_are_trimmed_and_deduplicated():
 
 
 def test_gemini_stream_rotates_on_unavailable_before_first_chunk(monkeypatch):
+    monkeypatch.setattr("app.agent.gemini_service._next_api_key_index", 0)
     created_keys = []
 
     def fake_client(api_key):
@@ -758,6 +800,13 @@ def test_approval_matching_rejects_quotes_questions_and_longer_unrelated_text():
     assert not _approval("how long will delivery take?")
     assert not _approval("The quote says: 'yes, place my order'")
     assert not _approval("yes, place my order because I am not asking")
+
+
+def test_declining_placement_does_not_cancel_a_pending_preview():
+    assert _cancel("Cancel the pending order")
+    assert _cancel("Stop this checkout")
+    assert not _cancel("Do not place the order yet; change the quantity to two")
+    assert not _cancel("Don't place the order until I approve")
 
 
 def test_high_value_acknowledgment_is_a_separate_chat_step(agent_db):

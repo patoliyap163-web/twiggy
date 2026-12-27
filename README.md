@@ -35,19 +35,80 @@ MCP Python server using streamable HTTP.
 
 ## Local setup
 
+Use two terminals. The backend reads the repository-root `.env`.
+
 ```powershell
 cd backend
 python -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 copy ..\.env.example ..\.env
-python seed_database.py --reset
+```
+
+Set `JWT_SECRET_KEY` in `.env` to a generated value of at least 32 bytes. For
+Genie checkout previews, also set a persistent Fernet key as
+`CHECKOUT_CONFIRMATION_ENCRYPTION_KEY`:
+
+```powershell
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+```
+
+Copy the generated values into `.env`; do not commit them. Seed an empty local
+database once, then start the API:
+
+```powershell
+python seed_database.py
 uvicorn app.main:app --reload
 ```
 
+In a second terminal:
+
+```powershell
+cd frontend
+npm install
+copy .env.example .env
+npm run dev
+```
+
+The local Vite origin is `http://localhost:5173`, the API is
+`http://localhost:8000`, and MCP is `http://localhost:8000/mcp/`. MCP and CORS
+development allowlists are exact localhost origins/hosts derived from `PORT`;
+they are not wildcard entries. `VITE_API_BASE_URL` defaults locally and must be
+set explicitly for production builds.
+
 ## Environment variables
 
-See `.env.example`. Never commit real API keys or secrets.
+The root `.env.example` contains local defaults and every setting the app uses.
+The deployment platform must provide the production values directly; do not
+copy real secrets into the repository.
+
+| Variable | Production value / purpose |
+| --- | --- |
+| `APP_ENV` | `production`; enables strict startup validation. |
+| `PORT` | Supplied by Render; Uvicorn binds to this port. |
+| `DATABASE_URL` | Neon PostgreSQL URL. The app selects psycopg v3 and adds `sslmode=require` if none is present. |
+| `JWT_SECRET_KEY` | Secret, random value of at least 32 bytes. |
+| `JWT_ALGORITHM` | Keep `HS256` unless token issuance and all verifiers are changed together. |
+| `GEMINI_API_KEYS` | Secret comma-separated Gemini keys; `GEMINI_API_KEY` remains a backward-compatible optional key. |
+| `GEMINI_MODEL` | Defaults to `gemini-3.5-flash-lite`. |
+| `CHECKOUT_CONFIRMATION_ENCRYPTION_KEY` | Secret Fernet key; keep stable and back it up with the database. |
+| `CONFIRMATION_EXPIRY_SECONDS` | Preview lifetime; defaults to `900`. |
+| `MCP_URL` | Optional internal MCP URL. Blank uses `http://127.0.0.1:$PORT/mcp/` within the same Render process. |
+| `MCP_ALLOWED_HOSTS` | Comma-separated exact public backend hostnames; include the Render hostname and any custom backend domain. |
+| `MCP_ALLOWED_ORIGINS` | Explicit HTTPS origins permitted by MCP transport security (normally the deployed frontend origin). |
+| `MCP_ISSUER_URL` | Public HTTPS backend origin advertised by MCP protected-resource metadata. |
+| `MCP_RESOURCE_SERVER_URL` | Public HTTPS MCP URL, e.g. `https://<backend-host>/mcp/`. |
+| `CORS_ALLOWED_ORIGINS` | Explicit HTTPS frontend origins; add each Vercel/custom frontend domain. |
+| `STORE_SIMULATED_TIME` | Must be `real` in production; development defaults to deterministic `13:00` IST. |
+| `VITE_API_BASE_URL` | Public Render API origin, e.g. `https://<backend-host>`; configure as a Vercel build environment variable. |
+
+Production startup rejects missing Gemini/encryption configuration, SQLite or
+non-psycopg databases, non-HTTPS public MCP URLs/origins, wildcard hosts/origins,
+and non-real simulated store time. MCP itself stays mounted in the FastAPI
+process; no separate MCP service is needed. The MCP SDK advertises the configured
+public resource URLs while Genie uses the internal loopback URL to avoid a
+public network round-trip.
 
 ## Database seeding
 
@@ -55,11 +116,12 @@ The seeder reads the official JSON dataset preserved in `dataset/`:
 
 ```powershell
 cd backend
-python seed_database.py --reset
+python seed_database.py
 ```
 
 The seeding is reproducible and retains the official ids, including `R001` and
-`D0001`.
+`D0001`. The default command refuses to overwrite a populated database. Use
+`--reset` only for disposable local data; never use it against production.
 
 ## Test instructions
 
@@ -211,8 +273,9 @@ simulated and structural rather than a live database integration test.
 Configure `GEMINI_API_KEYS` (comma-separated), `GEMINI_MODEL`, and `MCP_URL`
 before using the agent. The optional `GEMINI_API_KEY` remains supported as a
 backwards-compatible additional key.
-`GEMINI_MODEL` defaults to `gemini-3.5-flash-lite` and `MCP_URL` defaults to
-`http://127.0.0.1:8000/mcp`.
+`GEMINI_MODEL` defaults to `gemini-3.5-flash-lite`. If `MCP_URL` is blank, the
+agent derives its same-process URL from `PORT` as
+`http://127.0.0.1:<PORT>/mcp/`.
 
 Send an authenticated request:
 
@@ -245,14 +308,81 @@ acknowledgment first, followed by a separate order approval.
 Gemini HTTP 429 and `RESOURCE_EXHAUSTED` responses are retried up to three times
 with 5-, 10-, and 20-second backoffs.
 
-## Deployment
+## Production deployment: Vercel + Render + Neon
 
-Set `DATABASE_URL` to a PostgreSQL URL, provide secrets through the deployment
-environment, run `python seed_database.py --reset`, and start with:
+This deployment keeps the existing architecture: one Vercel static frontend and
+one Render FastAPI process that also serves MCP. Neon supplies PostgreSQL. No
+Docker, separate MCP service, or reverse proxy is required for this setup.
+
+### 1. Create and seed Neon
+
+Create a Neon PostgreSQL database and keep its connection URL private. Set it as
+Render's `DATABASE_URL`; the backend converts `postgresql://` to
+`postgresql+psycopg://` and requires TLS with `sslmode=require` when the URL
+doesn't already specify an SSL mode. Run `python seed_database.py` once from a
+backend environment configured with that same URL. It refuses to overwrite
+existing restaurants; do not use `--reset` in production. Startup creates
+missing tables and applies the existing compatibility migration; it does not
+reset the database.
+
+### 2. Deploy the backend and integrated MCP endpoint to Render
+
+Create one Render web service from the repository with root directory `backend`,
+build command `pip install -r requirements.txt`, and start command:
 
 ```sh
-uvicorn app.main:app --host 0.0.0.0 --port 8000
+uvicorn app.main:app --host 0.0.0.0 --port $PORT
 ```
+
+Configure the production variables from the table above. At minimum, set
+`APP_ENV=production`, the Neon `DATABASE_URL`, `JWT_SECRET_KEY`,
+`GEMINI_API_KEYS`, `CHECKOUT_CONFIRMATION_ENCRYPTION_KEY`, and the HTTPS MCP
+URLs/host/origin lists for the Render and Vercel domains. Leave `MCP_URL` blank
+to use an internal loopback connection; `PORT` is supplied by Render. Set
+`STORE_SIMULATED_TIME=real`. Configure Render's health check path as
+`/api/health/ready`; `/api/health` remains a liveness-only endpoint.
+
+The MCP endpoint is served by this same process at
+`https://<backend-host>/mcp/` using Streamable HTTP. Public host validation is
+an exact allowlist (including the Render hostname), and production MCP/CORS
+origins must be explicit HTTPS origins. The existing bearer-token verifier still
+checks JWT signature, expiry, access-token type, and active user status; MCP
+tools derive user identity from the token subject. The app's JWTs do not contain
+an MCP resource/audience claim, so SDK resource matching remains disabled for
+compatibility. MCP clients must be given a token obtained from Twiggy; this
+project does not implement an OAuth authorization-code login flow.
+
+### 3. Deploy the frontend to Vercel
+
+Create a Vercel project with root directory `frontend`, build command
+`npm run build`, and output directory `dist`. Set the Vercel build environment
+variable `VITE_API_BASE_URL=https://<backend-host>` (no `/api` suffix), then
+deploy. `VITE_` variables are public; never put server secrets there. Add the
+exact Vercel deployment and custom frontend origins to both Render's
+`CORS_ALLOWED_ORIGINS` and `MCP_ALLOWED_ORIGINS`. If using Vercel preview URLs,
+add each allowed preview origin explicitly rather than using a wildcard.
+
+### 4. Verify the deployment
+
+1. Check `https://<backend-host>/api/health` and `/api/health/ready`.
+2. Load the Vercel app and complete signup/login; confirm profile and restaurant
+   requests reach Render.
+3. Obtain an evaluator-compatible token with `POST
+   https://<backend-host>/api/eval/token` and a JSON body such as
+   `{"diet":"veg","allergens":[],"city":"Vijayawada","budget":500}`. It returns
+   `{"token":"..."}` without signup/login and creates a fresh user for each valid
+   request.
+4. In MCP Inspector, select Streamable HTTP, connect to
+   `https://<backend-host>/mcp/`, and provide
+   `Authorization: Bearer <JWT_ACCESS_TOKEN>`. Discover tools, then exercise
+   restaurant/menu search, cart edits, preview, approval/place, and tracking.
+   The evaluator token can be used to discover tools; use a supported seeded
+   restaurant city for commerce checks.
+5. Test a browser CORS preflight from the configured Vercel origin and verify
+   authenticated chat SSE and order-event SSE.
+
+Production PostgreSQL connectivity and Render/Vercel behavior must be verified
+after deployment; local tests cannot prove the external services are reachable.
 
 ## Actual evaluation results
 
@@ -283,7 +413,8 @@ rate-limited requests without usage metadata may be omitted.
 
 Start the backend and obtain an access token from signup/login or
 `POST /api/eval/token`. Configure the client for **Streamable HTTP** at
-`http://127.0.0.1:8000/mcp/` and send the HTTP header
+`http://127.0.0.1:8000/mcp/` locally (or the configured public HTTPS URL in
+production) and send the HTTP header
 `Authorization: Bearer <JWT_ACCESS_TOKEN>`.
 
 - **Claude Desktop / Claude clients:** Add a remote Streamable HTTP MCP server
